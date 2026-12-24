@@ -1,0 +1,16 @@
+[project]
+name = "decktools"
+version = "0.1.0"
+description = "Offline catalog, dataset, and evaluation tooling for the Limitless deck-image recognizer"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28",
+    "pillow>=11",
+]
+
+[project.scripts]
+decktools = "decktools.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
