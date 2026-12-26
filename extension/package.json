@@ -1,0 +1,31 @@
+{
+  "name": "copy-decklist",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm": "RUSTFLAGS='-C target-feature=+simd128' CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --target wasm32-unknown-unknown -p deck-wasm && cp ../target/wasm32-unknown-unknown/release/deck_wasm.wasm public/deck.wasm",
+    "cards": "cargo run --release -p deckrec -- index --catalog ../data/catalog --out public/cards.bin --langs en",
+    "dev:chrome": "wxt -b chrome",
+    "dev:edge": "wxt -b edge",
+    "dev:firefox": "wxt -b firefox",
+    "dev:safari": "wxt -b safari",
+    "build:chrome": "wxt build -b chrome",
+    "build:edge": "wxt build -b edge",
+    "build:firefox": "wxt build -b firefox",
+    "build:safari": "wxt build -b safari",
+    "zip:chrome": "wxt zip -b chrome",
+    "zip:edge": "wxt zip -b edge",
+    "zip:firefox": "wxt zip -b firefox",
+    "zip:safari": "wxt zip -b safari",
+    "check": "wxt prepare && tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2",
+    "wxt": "0.21.5"
+  },
+  "dependencies": {
+    "effect": "^4.2.2"
+  }
+}

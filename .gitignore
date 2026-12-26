@@ -1,4 +1,9 @@
 /target
 /data
+/extension/.output
+/extension/.wxt
+/extension/node_modules
+/extension/public/cards.bin
+/extension/public/deck.wasm
 .venv/
 __pycache__/

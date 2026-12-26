@@ -22,6 +22,8 @@ Energy: 14
 |---|---|
 | `crates/deck-core` | Recognition library: layouts, resampling, reference index, matching, export text |
 | `crates/deckrec` | CLI: build an index, recognize images |
+| `crates/deck-wasm` | The recognizer as WebAssembly, for the extension |
+| `extension/` | Browser extension (WXT, bun): right-click a deck image on X, get the decklist |
 | `tools/` | Python (uv) tooling: catalog download, labeled dataset rendering, evaluation |
 | `data/` | Generated, git-ignored: catalog images, index, evaluation sets |
 
@@ -42,15 +44,40 @@ cargo build --release
 
 Indexing drops translated card images whose artwork does not match the English
 image of the same print (upstream data errors, e.g. swapped files); it reports
-each one. With all six languages the index holds ~98k references (~1 GB on
-disk and in memory). On a 12-thread Ryzen 7640U a deck takes ~45 ms median
-(~75 ms for 680px-wide inputs, which need extra blurring of candidates).
+each one. The index stores each card as a small JPEG, about 2.8 KB per card:
+56 MB for the ~20k English cards. Indexes built by older versions must be
+rebuilt. On a 12-thread Ryzen 7640U a deck takes ~45 ms median (~75 ms for
+680px-wide inputs, which need extra blurring of candidates).
 
 Matching speed comes from the rough pass: 8x8-cell vectors compared by sum of
 absolute differences, scanned once per image for all tiles together. This was
 chosen by benchmark over squared differences, per-tile scans, 4x4 cells, and
 CPU-specific builds; it is 3.6x faster than the first version with identical
 results on all evaluation sets.
+
+## Browser extension
+
+Right-click a photo on X, choose "Copy decklist", and the import text is on the
+clipboard. A card the recognizer cannot tell apart from another one is asked
+about instead of guessed. Everything runs in the browser, and nothing is
+downloaded or checked before the click.
+
+```sh
+cd extension
+bun install
+bun run wasm           # recognizer -> public/deck.wasm (needs the wasm32-unknown-unknown Rust target)
+bun run cards          # English card data -> public/cards.bin (needs the catalog from step 1)
+bun run build:chrome   # or build:edge, build:firefox, build:safari -> .output/
+bun run zip:chrome     # store package; same four browsers
+```
+
+To try it, open `chrome://extensions`, turn on developer mode and load
+`extension/.output/chrome-mv3`. In Firefox, open `about:debugging`, choose
+"This Firefox" and load `extension/.output/firefox-mv2/manifest.json`. Safari
+needs a Mac: `xcrun safari-web-extension-packager .output/safari-mv2`.
+
+When a new set releases, rebuild the catalog, run `bun run cards` and publish a
+new version.
 
 ## Evaluation
 
@@ -82,6 +109,11 @@ also as JPEG q85, 1200px q75, and 680px q80):
 
 "Equivalent" results return a different printing with the same name; every one
 observed was a reprint with identical card text.
+
+That table was measured with uncompressed reference images. With the JPEG index
+(English only, two sets of 120 decks x 4): 0 wrong accepted, 1 readable deck
+refused (at 680px), and 32 of 960 images list another printing of a card,
+up from 7. Half of those are 680px images.
 
 ## Renderer facts the recognizer relies on
 

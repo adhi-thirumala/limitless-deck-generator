@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- Source of public/icon-*.png: resvg -w N -h N scripts/icon.svg public/icon-N.png -->
+  <rect x="5" y="1" width="9" height="11" rx="1.5" fill="#7fb2f0"/>
+  <rect x="1" y="3" width="11" height="13" rx="2" fill="#fff"/>
+  <rect x="2" y="4" width="9" height="11" rx="1.5" fill="#1d5fbf"/>
+  <path d="M4 6.5h5M4 9.5h5M4 12.5h3" stroke="#fff" stroke-width="1" fill="none"/>
+</svg>
