@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/deck-core", "crates/deckrec"]
+members = ["crates/deck-core", "crates/deck-wasm", "crates/deckrec"]
 resolver = "2"
 
 [workspace.package]
@@ -8,3 +8,7 @@ license = "AGPL-3.0-only"
 
 [profile.release]
 debug = 1
+
+# Shipped inside the extension; with debug info the file is 17 MB.
+[profile.release.package.deck-wasm]
+strip = true

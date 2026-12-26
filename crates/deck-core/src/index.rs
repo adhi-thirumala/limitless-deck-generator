@@ -4,13 +4,18 @@
 //! pixel, chroma averaged over 2x2 blocks (JPEG stores chroma at that
 //! resolution, so finer chroma would mostly measure compression).
 //!
-//! File format: `DECKIDX2`, u64 little-endian header length, JSON header,
-//! then `refs.len()` descriptors of `DESC_LEN` bytes.
+//! File format (integers little-endian): `DECKIDX3`, u64 header length, JSON
+//! header, one shortlist vector per reference, `refs.len() + 1` u32 file
+//! offsets, then one JPEG thumbnail per reference between those offsets. The
+//! bytes all thumbnails start with are stored once, in the header.
+//! Opening a file decodes no thumbnail; `Index::desc` decodes on demand.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
+use image::codecs::jpeg::JpegEncoder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,9 +36,12 @@ const POOL: usize = 8;
 const POOL_W: usize = CANON_W / POOL;
 const POOL_H: usize = CANON_H / POOL;
 const CHROMA_POOL: usize = POOL / 2;
-const MAGIC: &[u8; 8] = b"DECKIDX2";
+const MAGIC: &[u8; 8] = b"DECKIDX3";
+/// Lower quality still names the right card, but more often another printing of
+/// it, whose image differs by less than the compression error.
+const JPEG_QUALITY: u8 = 70;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CardRef {
     pub set: String,
     pub number: String,
@@ -45,7 +53,29 @@ pub struct CardRef {
 #[derive(Serialize, Deserialize)]
 struct Header {
     canon: [usize; 2],
-    refs: Vec<CardRef>,
+    /// What every thumbnail file starts with (the JPEG tables).
+    jpeg_prefix: Vec<u8>,
+    /// Every distinct set, name, category and language.
+    strings: Vec<String>,
+    refs: Vec<PackedRef>,
+}
+
+/// `CardRef` with everything but the number as positions in `Header::strings`.
+#[derive(Serialize, Deserialize)]
+struct PackedRef(usize, String, usize, usize, usize);
+
+fn pack_refs(refs: &[CardRef]) -> (Vec<String>, Vec<PackedRef>) {
+    let mut strings = Vec::new();
+    let mut ids = HashMap::new();
+    let mut id = |s: &str| {
+        *ids.entry(s.to_string()).or_insert_with(|| {
+            strings.push(s.to_string());
+            strings.len() - 1
+        })
+    };
+    let packed =
+        refs.iter().map(|r| PackedRef(id(&r.set), r.number.clone(), id(&r.name), id(&r.category), id(&r.lang))).collect();
+    (strings, packed)
 }
 
 #[derive(Deserialize)]
@@ -59,8 +89,10 @@ struct CatalogCard {
 
 pub struct Index {
     pub refs: Vec<CardRef>,
-    /// `DESC_LEN` bytes per reference.
-    descs: Vec<u8>,
+    file: Vec<u8>,
+    /// Thumbnail `i` is `jpeg_prefix` plus `file[offsets[i]..offsets[i + 1]]`.
+    jpeg_prefix: Vec<u8>,
+    offsets: Vec<usize>,
     /// Badge-masked pooled vectors, `mask.pooled_len()` bytes per reference.
     pub pooled: Vec<u8>,
     pub mask: CanonMask,
@@ -208,11 +240,32 @@ pub fn degrade(desc: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-/// Descriptor of a reference card image, composited like the renderer.
-pub fn reference_descriptor(bytes: &[u8]) -> image::ImageResult<Vec<u8>> {
+/// Canonical thumbnail of a reference card image, composited like the renderer.
+fn thumbnail(bytes: &[u8]) -> image::ImageResult<Img> {
     let decoded = image::load_from_memory(bytes)?;
     let rgba = Img::premultiplied_rgba(&decoded);
-    Ok(describe(&resize(&rgba, CANON_W, CANON_H).over(BACKGROUND)))
+    Ok(resize(&rgba, CANON_W, CANON_H).over(BACKGROUND))
+}
+
+fn compress(thumb: &Img) -> Vec<u8> {
+    let rgb: Vec<u8> = thumb.px.iter().copied().map(quantize).collect();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY)
+        .encode(&rgb, CANON_W as u32, CANON_H as u32, image::ExtendedColorType::Rgb8)
+        .expect("valid dimensions");
+    jpeg
+}
+
+/// How many leading bytes all files share.
+fn common_prefix(files: &[&[u8]]) -> usize {
+    let Some((first, rest)) = files.split_first() else { return 0 };
+    rest.iter().fold(first.len(), |n, file| first[..n].iter().zip(*file).take_while(|(a, b)| a == b).count())
+}
+
+struct Reference {
+    card: CardRef,
+    desc: Vec<u8>,
+    jpeg: Vec<u8>,
 }
 
 /// Build an index from a catalog directory produced by `decktools catalog`.
@@ -237,12 +290,12 @@ pub fn build(catalog: &Path, langs: &[String], out: &Path) -> io::Result<(usize,
         })
         .collect();
 
-    let built: Vec<Option<(CardRef, Vec<u8>)>> = jobs
+    let built: Vec<Option<Reference>> = jobs
         .into_par_iter()
-        .map(|(r, rel)| {
+        .map(|(card, rel)| {
             let bytes = fs::read(catalog.join(&rel)).ok()?;
-            match reference_descriptor(&bytes) {
-                Ok(desc) => Some((r, desc)),
+            match thumbnail(&bytes) {
+                Ok(thumb) => Some(Reference { card, desc: describe(&thumb), jpeg: compress(&thumb) }),
                 Err(e) => {
                     eprintln!("skipping {rel}: {e}");
                     None
@@ -251,20 +304,36 @@ pub fn build(catalog: &Path, langs: &[String], out: &Path) -> io::Result<(usize,
         })
         .collect();
     let skipped = built.iter().filter(|b| b.is_none()).count();
-    let mut built: Vec<(CardRef, Vec<u8>)> = built.into_iter().flatten().collect();
+    let mut built: Vec<Reference> = built.into_iter().flatten().collect();
     let inconsistent = drop_inconsistent_translations(&mut built);
-    let (refs, descs): (Vec<CardRef>, Vec<Vec<u8>>) = built.into_iter().unzip();
 
-    let header = serde_json::to_vec(&Header { canon: [CANON_W, CANON_H], refs })?;
+    // Vectors come from the uncompressed descriptors.
+    let mask = CanonMask::new();
+    let pooled: Vec<u8> = built.iter().flat_map(|r| mask.pool(&r.desc)).collect();
+    let (refs, jpegs): (Vec<CardRef>, Vec<Vec<u8>>) = built.into_iter().map(|r| (r.card, r.jpeg)).unzip();
+    let mut images: Vec<&[u8]> = jpegs.iter().map(Vec::as_slice).collect();
+    let shared = common_prefix(&images);
+    let jpeg_prefix = images.first().map_or_else(Vec::new, |first| first[..shared].to_vec());
+    images.iter_mut().for_each(|image| *image = &image[shared..]);
+    let (strings, refs) = pack_refs(&refs);
+    let header = serde_json::to_vec(&Header { canon: [CANON_W, CANON_H], jpeg_prefix, strings, refs })?;
+
     let mut f = BufWriter::new(fs::File::create(out)?);
     f.write_all(MAGIC)?;
     f.write_all(&(header.len() as u64).to_le_bytes())?;
     f.write_all(&header)?;
-    for d in &descs {
-        f.write_all(d)?;
+    f.write_all(&pooled)?;
+    let mut offset = 16 + header.len() + pooled.len() + (images.len() + 1) * 4;
+    f.write_all(&(offset as u32).to_le_bytes())?;
+    for image in &images {
+        offset += image.len();
+        f.write_all(&u32::try_from(offset).map_err(io::Error::other)?.to_le_bytes())?;
+    }
+    for image in &images {
+        f.write_all(image)?;
     }
     f.flush()?;
-    Ok((descs.len(), skipped + inconsistent))
+    Ok((images.len(), skipped + inconsistent))
 }
 
 /// Artwork window of a canonical card (below the name bar, above the attack
@@ -291,20 +360,20 @@ fn art_distance(a: &[u8], b: &[u8]) -> f32 {
 /// Remove translated references whose artwork does not match the English
 /// image of the same print (upstream data errors such as swapped files).
 /// Such an image would otherwise vouch for the wrong card. Returns the count removed.
-fn drop_inconsistent_translations(built: &mut Vec<(CardRef, Vec<u8>)>) -> usize {
-    let english: std::collections::HashMap<(&str, &str), usize> = built
+fn drop_inconsistent_translations(built: &mut Vec<Reference>) -> usize {
+    let english: HashMap<(&str, &str), usize> = built
         .iter()
         .enumerate()
-        .filter(|(_, (r, _))| r.lang == "en")
-        .map(|(i, (r, _))| ((r.set.as_str(), r.number.as_str()), i))
+        .filter(|(_, r)| r.card.lang == "en")
+        .map(|(i, r)| ((r.card.set.as_str(), r.card.number.as_str()), i))
         .collect();
     let mut scored: Vec<(f32, usize)> = built
         .iter()
         .enumerate()
-        .filter(|(_, (r, _))| r.lang != "en")
-        .filter_map(|(i, (r, d))| {
-            let en = english.get(&(r.set.as_str(), r.number.as_str()))?;
-            Some((art_distance(d, &built[*en].1), i))
+        .filter(|(_, r)| r.card.lang != "en")
+        .filter_map(|(i, r)| {
+            let en = english.get(&(r.card.set.as_str(), r.card.number.as_str()))?;
+            Some((art_distance(&r.desc, &built[*en].desc), i))
         })
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -317,7 +386,7 @@ fn drop_inconsistent_translations(built: &mut Vec<(CardRef, Vec<u8>)>) -> usize 
     }
     let mut drop = vec![false; built.len()];
     for &(d, i) in scored.iter().take_while(|(d, _)| *d > ART_MAX_RMS) {
-        let r = &built[i].0;
+        let r = &built[i].card;
         eprintln!("  dropped {} {} {} {}: artwork differs from English (rms {d:.1})", r.set, r.number, r.lang, r.name);
         drop[i] = true;
     }
@@ -332,27 +401,93 @@ fn drop_inconsistent_translations(built: &mut Vec<(CardRef, Vec<u8>)>) -> usize 
 
 impl Index {
     pub fn load(path: &Path) -> io::Result<Self> {
-        let data = fs::read(path)?;
+        Self::from_bytes(fs::read(path)?)
+    }
+
+    pub fn from_bytes(data: Vec<u8>) -> io::Result<Self> {
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
         if data.len() < 16 || &data[..8] != MAGIC {
             return Err(bad("not a deck index (or built by an older version; rebuild it)"));
         }
+        let truncated = || bad("index is truncated");
         let hlen = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
-        let header: Header = serde_json::from_slice(&data[16..16 + hlen])?;
-        if header.canon != [CANON_W, CANON_H] {
+        let (header, body) = data[16..].split_at_checked(hlen).ok_or_else(truncated)?;
+        let Header { canon, jpeg_prefix, strings, refs } = serde_json::from_slice(header)?;
+        if canon != [CANON_W, CANON_H] {
             return Err(bad("index built with a different canonical size"));
         }
-        let mut descs = data;
-        descs.drain(..16 + hlen); // reuse the read buffer instead of copying the body
-        if descs.len() != header.refs.len() * DESC_LEN {
+        let mask = CanonMask::new();
+        let (pooled, body) = body.split_at_checked(refs.len() * mask.pooled_len()).ok_or_else(truncated)?;
+        let offsets = body.get(..(refs.len() + 1) * 4).ok_or_else(truncated)?;
+        let offsets: Vec<usize> = offsets.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b) as usize).collect();
+        if offsets[refs.len()] != data.len() {
             return Err(bad("index body size does not match header"));
         }
-        let mask = CanonMask::new();
-        let pooled = descs.par_chunks(DESC_LEN).flat_map_iter(|d| mask.pool(d)).collect();
-        Ok(Self { refs: header.refs, descs, pooled, mask })
+        let refs = refs
+            .into_iter()
+            .map(|PackedRef(set, number, name, category, lang)| CardRef {
+                set: strings[set].clone(),
+                number,
+                name: strings[name].clone(),
+                category: strings[category].clone(),
+                lang: strings[lang].clone(),
+            })
+            .collect();
+        let pooled = pooled.to_vec();
+        Ok(Self { refs, file: data, jpeg_prefix, offsets, pooled, mask })
     }
 
-    pub fn desc(&self, i: usize) -> &[u8] {
-        &self.descs[i * DESC_LEN..(i + 1) * DESC_LEN]
+    /// Decodes the descriptor of reference `i`.
+    pub fn desc(&self, i: usize) -> Vec<u8> {
+        let jpeg = [&self.jpeg_prefix[..], &self.file[self.offsets[i]..self.offsets[i + 1]]].concat();
+        let thumb = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).expect("thumbnail written by `build`");
+        describe(&Img::rgb(&thumb))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cards of clearly different colors, so a reference paired with another
+    /// card's thumbnail or vector is far off.
+    #[test]
+    fn built_index_returns_each_card_with_its_own_image() {
+        let dir = std::env::temp_dir().join(format!("deck-index-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let color = |i: u32| image::Rgb([(i * 40) as u8, (255 - i * 40) as u8, (i % 2 * 200) as u8]);
+        let mut cards = String::new();
+        for i in 0..6 {
+            // Different detail gives thumbnails of different compressed sizes.
+            image::RgbImage::from_fn(136, 192, |x, y| if (x * y) % (40 * i + 7) == 0 { image::Rgb([128; 3]) } else { color(i) })
+                .save(dir.join(format!("{i}.png")))
+                .unwrap();
+            let card = serde_json::json!({
+                "set": format!("S{}", i / 2), "number": i.to_string(), "name": format!("Card {i}"),
+                "category": "pokemon", "images": { "en": format!("{i}.png") },
+            });
+            cards += &format!("{card}\n");
+        }
+        fs::write(dir.join("cards.jsonl"), cards).unwrap();
+        let out = dir.join("index.bin");
+        assert_eq!(build(&dir, &["en".into()], &out).unwrap(), (6, 0));
+        let index = Index::load(&out).unwrap();
+        let bytes = fs::read(&out).unwrap();
+        let originals: Vec<Vec<u8>> =
+            (0..6).map(|i| describe(&thumbnail(&fs::read(dir.join(format!("{i}.png"))).unwrap()).unwrap())).collect();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let plen = index.mask.pooled_len();
+        for (i, r) in index.refs.iter().enumerate() {
+            let want = (format!("S{}", i / 2), i.to_string(), format!("Card {i}"));
+            assert_eq!((&r.set, &r.number, &r.name), (&want.0, &want.1, &want.2));
+            assert_eq!((r.category.as_str(), r.lang.as_str()), ("pokemon", "en"));
+            assert_eq!(index.pooled[i * plen..(i + 1) * plen], index.mask.pool(&originals[i]));
+            let desc = index.desc(i);
+            let nearest = (0..6)
+                .min_by(|&a, &b| index.mask.distance(&desc, &originals[a]).total_cmp(&index.mask.distance(&desc, &originals[b])));
+            assert_eq!(nearest, Some(i));
+        }
+        assert!(Index::from_bytes(bytes[..bytes.len() - 1].to_vec()).is_err());
     }
 }

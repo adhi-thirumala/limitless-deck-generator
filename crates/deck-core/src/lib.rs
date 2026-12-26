@@ -7,4 +7,4 @@ pub mod layout;
 pub mod recognize;
 
 pub use index::Index;
-pub use recognize::{Recognition, Recognizer};
+pub use recognize::{DeckRead, Recognition, Recognizer, check_layout};

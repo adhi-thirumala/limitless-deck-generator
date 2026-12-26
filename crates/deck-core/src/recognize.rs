@@ -3,12 +3,12 @@
 use std::io::Cursor;
 
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::export::{self, DeckLine};
 use crate::imageops::{Img, resize};
 use crate::index::{self, CANON_H, CANON_W, Index};
-use crate::layout::{self, Canvas, Profile};
+use crate::layout::{self, Canvas, LayoutFit, Profile};
 
 const BADGES: [&[u8]; 20] = [
     include_bytes!("../assets/badges/1.png"), include_bytes!("../assets/badges/2.png"),
@@ -57,6 +57,98 @@ impl Default for Thresholds {
     }
 }
 
+/// How far the closest match can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    Certain,
+    /// Good enough on its own, but the runner-up is about as good.
+    Ambiguous,
+    Unreadable,
+}
+
+fn judge(best: f32, runner_up: Option<f32>, max_rms: f32, min_ratio: f32) -> Verdict {
+    if best > max_rms {
+        Verdict::Unreadable
+    } else if runner_up.is_some_and(|r| r < best * min_ratio) {
+        Verdict::Ambiguous
+    } else {
+        Verdict::Certain
+    }
+}
+
+impl Thresholds {
+    fn card(&self, best: f32, competitor: Option<f32>, low_res: bool) -> Verdict {
+        let max_rms = if low_res { self.card_max_rms_low_res } else { self.card_max_rms };
+        judge(best, competitor, max_rms, self.card_min_ratio)
+    }
+
+    fn quantity(&self, best: f32, runner_up: f32) -> Verdict {
+        judge(best, Some(runner_up), self.qty_max_rms, self.qty_min_ratio)
+    }
+
+    /// Reason and refusal for a fitted layout that cannot be read.
+    fn layout_problem(&self, fit: &LayoutFit) -> Option<(&'static str, Refusal)> {
+        if fit.mismatch > self.layout_max_mismatch || fit.empty_tiles > 0 {
+            Some(("layout_not_recognized", Refusal::NotADeck))
+        } else if fit.runner_up - fit.mismatch < self.layout_min_margin {
+            Some(("layout_ambiguous", Refusal::NotADeck))
+        } else if fit.profile.truncated {
+            Some(("layout_truncated", Refusal::TooManyCards))
+        } else {
+            None
+        }
+    }
+}
+
+/// A deck image with every remaining choice spelled out, or why there is none.
+/// Serializes to the types of the same names in `extension/lib/deck.ts`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DeckRead {
+    Deck { tiles: Vec<Tile> },
+    Refused { reason: Refusal },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    BadImage,
+    NotADeck,
+    TooManyCards,
+    UnreadableCard,
+    UnreadableQuantity,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Tile {
+    pub rect: Rect,
+    /// Closest match first; a single option is certain.
+    pub options: Vec<Line>,
+}
+
+/// Tile rectangle in 1280x720 canvas units.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Line {
+    pub qty: u32,
+    pub card: Card,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub set: String,
+    pub number: String,
+    pub name: String,
+    pub category: String,
+}
+
 #[derive(Debug)]
 pub enum InputError {
     Decode(String),
@@ -77,6 +169,8 @@ pub struct Candidate {
     pub set: String,
     pub number: String,
     pub name: String,
+    #[serde(skip)]
+    pub category: String,
     pub lang: String,
     pub rms: f32,
 }
@@ -94,6 +188,69 @@ pub struct TileResult {
     pub competitor: Option<Candidate>,
     pub qty_rms: f32,
     pub qty_runner_up_rms: f32,
+    #[serde(skip)]
+    qty_runner_up: u32,
+    #[serde(skip)]
+    card_verdict: Verdict,
+    #[serde(skip)]
+    qty_verdict: Verdict,
+}
+
+impl TileResult {
+    /// Why this tile keeps the deck from being recognized outright.
+    fn problem(&self, i: usize) -> Option<String> {
+        let best = format!("{} {} {}", self.name, self.set, self.number);
+        match (self.card_verdict, &self.competitor) {
+            (Verdict::Unreadable, _) => {
+                return Some(format!("card_ambiguous: tile {i}: best match {best} rms {:.1}", self.card_rms));
+            }
+            (Verdict::Ambiguous, Some(c)) => {
+                return Some(format!(
+                    "card_ambiguous: tile {i}: {best} ({:.1}) vs {} {} {} ({:.1})",
+                    self.card_rms, c.name, c.set, c.number, c.rms
+                ));
+            }
+            _ => {}
+        }
+        (self.qty_verdict != Verdict::Certain).then(|| {
+            format!(
+                "quantity_unreadable: tile {i}: best {} ({:.1}), next {} ({:.1})",
+                self.qty, self.qty_rms, self.qty_runner_up, self.qty_runner_up_rms
+            )
+        })
+    }
+
+    /// Every reading the scores leave open, closest match first.
+    fn options(&self) -> Result<Vec<Line>, Refusal> {
+        if self.card_verdict == Verdict::Unreadable {
+            return Err(Refusal::UnreadableCard);
+        }
+        if self.qty_verdict == Verdict::Unreadable {
+            return Err(Refusal::UnreadableQuantity);
+        }
+        let mut cards = vec![Card {
+            set: self.set.clone(),
+            number: self.number.clone(),
+            name: self.name.clone(),
+            category: self.category.clone(),
+        }];
+        if self.card_verdict == Verdict::Ambiguous {
+            cards.extend(self.competitor.iter().map(|c| Card {
+                set: c.set.clone(),
+                number: c.number.clone(),
+                name: c.name.clone(),
+                category: c.category.clone(),
+            }));
+        }
+        let mut quantities = vec![self.qty];
+        if self.qty_verdict == Verdict::Ambiguous {
+            quantities.push(self.qty_runner_up);
+        }
+        Ok(cards
+            .into_iter()
+            .flat_map(|card| quantities.iter().map(move |&qty| Line { qty, card: card.clone() }))
+            .collect())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -186,9 +343,31 @@ pub struct Recognizer {
     pub thresholds: Thresholds,
 }
 
-enum TileError {
-    Card(String),
-    Quantity(String),
+fn decode(bytes: &[u8]) -> Result<Img, InputError> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| InputError::Decode(e.to_string()))?;
+    let (w, h) = reader.into_dimensions().map_err(|e| InputError::Decode(e.to_string()))?;
+    if w > MAX_DIMENSION || h > MAX_DIMENSION {
+        return Err(InputError::TooLarge(w, h));
+    }
+    let decoded = image::load_from_memory(bytes).map_err(|e| InputError::Decode(e.to_string()))?;
+    Ok(Img::rgb(&decoded))
+}
+
+fn deck_layout<'a>(img: &'a Img, t: &Thresholds) -> Result<(Canvas<'a>, LayoutFit), Refusal> {
+    let canvas = Canvas::new(img).ok_or(Refusal::NotADeck)?;
+    let fit = layout::fit(&canvas);
+    match t.layout_problem(&fit) {
+        Some((_, refusal)) => Err(refusal),
+        None => Ok((canvas, fit)),
+    }
+}
+
+/// Whether the image is a complete deck export; needs no card data.
+pub fn check_layout(bytes: &[u8], t: &Thresholds) -> Result<(), Refusal> {
+    let img = decode(bytes).map_err(|_| Refusal::BadImage)?;
+    deck_layout(&img, t).map(|_| ())
 }
 
 impl Recognizer {
@@ -206,15 +385,27 @@ impl Recognizer {
     }
 
     pub fn recognize(&self, bytes: &[u8]) -> Result<Recognition, InputError> {
-        let reader = image::ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|e| InputError::Decode(e.to_string()))?;
-        let (w, h) = reader.into_dimensions().map_err(|e| InputError::Decode(e.to_string()))?;
-        if w > MAX_DIMENSION || h > MAX_DIMENSION {
-            return Err(InputError::TooLarge(w, h));
-        }
-        let decoded = image::load_from_memory(bytes).map_err(|e| InputError::Decode(e.to_string()))?;
-        Ok(self.recognize_image(&Img::rgb(&decoded)))
+        Ok(self.recognize_image(&decode(bytes)?))
+    }
+
+    /// Like `recognize`, but tiles with two plausible readings list both
+    /// instead of failing the whole deck.
+    pub fn read(&self, bytes: &[u8]) -> DeckRead {
+        self.try_read(bytes).map_or_else(|reason| DeckRead::Refused { reason }, |tiles| DeckRead::Deck { tiles })
+    }
+
+    fn try_read(&self, bytes: &[u8]) -> Result<Vec<Tile>, Refusal> {
+        let img = decode(bytes).map_err(|_| Refusal::BadImage)?;
+        let (canvas, fit) = deck_layout(&img, &self.thresholds)?;
+        self.tiles(&canvas, &fit)
+            .iter()
+            .enumerate()
+            .map(|(i, tile)| {
+                let (x, y) = fit.profile.tile_origin(i);
+                let rect = Rect { x, y, w: fit.profile.tile_w, h: fit.profile.tile_h };
+                Ok(Tile { rect, options: tile.options()? })
+            })
+            .collect()
     }
 
     pub fn recognize_image(&self, img: &Img) -> Recognition {
@@ -231,7 +422,6 @@ impl Recognizer {
             return refuse("not_an_imggen_canvas");
         };
         let fit = layout::fit(&canvas);
-        let t = &self.thresholds;
         let mut out = Recognition {
             outcome: "unreadable",
             reason: None,
@@ -241,56 +431,15 @@ impl Recognizer {
             tiles: Vec::new(),
             text: None,
         };
-        if fit.mismatch > t.layout_max_mismatch || fit.empty_tiles > 0 {
-            out.reason = Some("layout_not_recognized".into());
+        if let Some((reason, _)) = self.thresholds.layout_problem(&fit) {
+            out.reason = Some(reason.into());
             return out;
         }
-        if fit.runner_up - fit.mismatch < t.layout_min_margin {
-            out.reason = Some("layout_ambiguous".into());
-            return out;
-        }
-        if fit.profile.truncated {
-            out.reason = Some("layout_truncated".into());
-            return out;
-        }
-
-        let full = if fit.profile.badge().w == self.large_badges.w { &self.large_badges } else { &self.small_badges };
-        let degraded;
-        let badges = if canvas.sx < 0.95 {
-            degraded = full.degraded(canvas.sx, canvas.sy);
-            &degraded
-        } else {
-            full
-        };
         // Every tile is evaluated (its scores are reported even on refusal);
         // the first failing tile decides the refusal reason.
-        let profile = fit.profile;
-        let queries: Vec<Vec<u8>> = (0..fit.tiles)
-            .into_par_iter()
-            .map(|i| {
-                let (x, y) = profile.tile_origin(i);
-                let rect = (profile.tile_w as f64, profile.tile_h as f64);
-                index::describe(&canvas.sample(x as f64, y as f64, rect.0, rect.1, CANON_W, CANON_H))
-            })
-            .collect();
-        let shortlists = self.shortlist(&queries);
-        let results: Vec<(TileResult, Option<TileError>)> = (0..fit.tiles)
-            .into_par_iter()
-            .map(|i| self.tile(&canvas, profile, badges, i, &queries[i], &shortlists[i]))
-            .collect();
-
-        let mut failure = None;
-        for (i, (tile, err)) in results.into_iter().enumerate() {
-            out.tiles.push(tile);
-            if let (None, Some(err)) = (&failure, err) {
-                failure = Some(match err {
-                    TileError::Card(m) => format!("card_ambiguous: tile {i}: {m}"),
-                    TileError::Quantity(m) => format!("quantity_unreadable: tile {i}: {m}"),
-                });
-            }
-        }
-        if let Some(reason) = failure {
-            out.reason = Some(reason);
+        out.tiles = self.tiles(&canvas, &fit);
+        out.reason = out.tiles.iter().enumerate().find_map(|(i, tile)| tile.problem(i));
+        if out.reason.is_some() {
             return out;
         }
         let lines: Vec<DeckLine> = out
@@ -307,6 +456,31 @@ impl Recognizer {
         out.text = Some(export::ptcgl_text(&lines));
         out.outcome = "recognized";
         out
+    }
+
+    fn tiles(&self, canvas: &Canvas, fit: &LayoutFit) -> Vec<TileResult> {
+        let profile = fit.profile;
+        let full = if profile.badge().w == self.large_badges.w { &self.large_badges } else { &self.small_badges };
+        let degraded;
+        let badges = if canvas.sx < 0.95 {
+            degraded = full.degraded(canvas.sx, canvas.sy);
+            &degraded
+        } else {
+            full
+        };
+        let queries: Vec<Vec<u8>> = (0..fit.tiles)
+            .into_par_iter()
+            .map(|i| {
+                let (x, y) = profile.tile_origin(i);
+                let rect = (profile.tile_w as f64, profile.tile_h as f64);
+                index::describe(&canvas.sample(x as f64, y as f64, rect.0, rect.1, CANON_W, CANON_H))
+            })
+            .collect();
+        let shortlists = self.shortlist(&queries);
+        (0..fit.tiles)
+            .into_par_iter()
+            .map(|i| self.tile(canvas, profile, badges, i, &queries[i], &shortlists[i]))
+            .collect()
     }
 
     /// For each tile query, the `SHORTLIST` references with the closest pooled
@@ -357,7 +531,7 @@ impl Recognizer {
         i: usize,
         query: &[u8],
         short: &[usize],
-    ) -> (TileResult, Option<TileError>) {
+    ) -> TileResult {
         let (x, y) = profile.tile_origin(i);
         let (tw, th) = (profile.tile_w as f64, profile.tile_h as f64);
         let idx = &self.index;
@@ -373,9 +547,9 @@ impl Recognizer {
             .iter()
             .map(|&r| {
                 let rms = if degrade {
-                    idx.mask.distance(query, &index::degrade(idx.desc(r), src_w, src_h))
+                    idx.mask.distance(query, &index::degrade(&idx.desc(r), src_w, src_h))
                 } else {
-                    idx.mask.distance(query, idx.desc(r))
+                    idx.mask.distance(query, &idx.desc(r))
                 };
                 (rms, r)
             })
@@ -389,7 +563,14 @@ impl Recognizer {
             .find(|(_, r)| idx.refs[*r].name != best_ref.name || idx.refs[*r].category != best_ref.category)
             .map(|&(rms, r)| {
                 let c = &idx.refs[r];
-                Candidate { set: c.set.clone(), number: c.number.clone(), name: c.name.clone(), lang: c.lang.clone(), rms }
+                Candidate {
+                    set: c.set.clone(),
+                    number: c.number.clone(),
+                    name: c.name.clone(),
+                    category: c.category.clone(),
+                    lang: c.lang.clone(),
+                    rms,
+                }
             });
 
         // Quantity badge.
@@ -397,9 +578,10 @@ impl Recognizer {
         let observed = canvas.sample((x + b.x) as f64, (y + b.y) as f64, b.w as f64, b.h as f64, b.w, b.h);
         let ranked = badges.rank(&observed);
         let (qty, qty_rms) = ranked[0];
-        let qty_runner_up_rms = ranked[1].1;
+        let (qty_runner_up, qty_runner_up_rms) = ranked[1];
 
-        let tile = TileResult {
+        let t = &self.thresholds;
+        TileResult {
             qty,
             set: best_ref.set.clone(),
             number: best_ref.number.clone(),
@@ -407,29 +589,113 @@ impl Recognizer {
             category: best_ref.category.clone(),
             lang: best_ref.lang.clone(),
             card_rms: best_rms,
-            competitor: competitor.clone(),
+            card_verdict: t.card(best_rms, competitor.as_ref().map(|c| c.rms), degrade),
+            competitor,
             qty_rms,
             qty_runner_up_rms,
+            qty_runner_up,
+            qty_verdict: t.quantity(qty_rms, qty_runner_up_rms),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::PROFILES;
+
+    fn card(name: &str) -> Card {
+        Card { set: "TWM".into(), number: "25".into(), name: name.into(), category: "pokemon".into() }
+    }
+
+    /// A tile matching "Best" x4 with runner-ups "Other" and x1, scored with the default thresholds.
+    fn tile((card_rms, other_rms): (f32, f32), (qty_rms, qty_runner_up_rms): (f32, f32), low_res: bool) -> TileResult {
+        let t = Thresholds::default();
+        let (best, other) = (card("Best"), card("Other"));
+        TileResult {
+            qty: 4,
+            set: best.set,
+            number: best.number,
+            name: best.name,
+            category: best.category,
+            lang: "en".into(),
+            card_rms,
+            competitor: Some(Candidate {
+                set: other.set,
+                number: other.number,
+                name: other.name,
+                category: other.category,
+                lang: "en".into(),
+                rms: other_rms,
+            }),
+            qty_rms,
+            qty_runner_up_rms,
+            qty_runner_up: 1,
+            card_verdict: t.card(card_rms, Some(other_rms), low_res),
+            qty_verdict: t.quantity(qty_rms, qty_runner_up_rms),
+        }
+    }
+
+    fn lines(options: &[(u32, &str)]) -> Result<Vec<Line>, Refusal> {
+        Ok(options.iter().map(|&(qty, name)| Line { qty, card: card(name) }).collect())
+    }
+
+    const CLEAR: (f32, f32) = (2.0, 40.0);
+
+    #[test]
+    fn card_scores_map_to_one_option_two_options_or_refusal() {
+        // Exactly on a limit is still accepted.
+        assert_eq!(tile((11.0, 16.5), CLEAR, false).options(), lines(&[(4, "Best")]));
+        assert_eq!(tile((11.0, 16.5f32.next_down()), CLEAR, false).options(), lines(&[(4, "Best"), (4, "Other")]));
+        assert_eq!(tile((11.0f32.next_up(), 90.0), CLEAR, false).options(), Err(Refusal::UnreadableCard));
+        // Over the limit there is no choice to offer, however close the runner-up.
+        assert_eq!(tile((11.0f32.next_up(), 11.1), CLEAR, false).options(), Err(Refusal::UnreadableCard));
+
+        assert_eq!(tile((15.0, 22.5), CLEAR, true).options(), lines(&[(4, "Best")]));
+        assert_eq!(tile((15.0f32.next_up(), 90.0), CLEAR, true).options(), Err(Refusal::UnreadableCard));
+    }
+
+    #[test]
+    fn quantity_scores_map_to_one_option_two_options_or_refusal() {
+        assert_eq!(tile(CLEAR, (25.0, 37.5), false).options(), lines(&[(4, "Best")]));
+        assert_eq!(tile(CLEAR, (25.0, 37.5f32.next_down()), false).options(), lines(&[(4, "Best"), (1, "Best")]));
+        assert_eq!(tile(CLEAR, (25.0f32.next_up(), 90.0), false).options(), Err(Refusal::UnreadableQuantity));
+    }
+
+    #[test]
+    fn unclear_card_and_quantity_offer_every_combination() {
+        let both = tile((8.0, 9.0), (20.0, 21.0), false);
+        assert_eq!(both.options(), lines(&[(4, "Best"), (1, "Best"), (4, "Other"), (1, "Other")]));
+        // An unreadable half refuses even when the other half would be a choice.
+        assert_eq!(tile((8.0, 9.0), (26.0, 27.0), false).options(), Err(Refusal::UnreadableQuantity));
+        assert_eq!(tile((12.0, 13.0), (26.0, 27.0), false).options(), Err(Refusal::UnreadableCard));
+    }
+
+    /// Whatever `recognize` refuses must never come out of `read` as certain, and vice versa.
+    #[test]
+    fn single_option_exactly_when_recognize_accepts() {
+        let scores = [(2.0, 40.0), (10.0, 14.9), (10.0, 15.0), (11.0, 16.5), (11.1, 40.0), (25.0, 37.5), (25.1, 90.0)];
+        for card in scores {
+            for quantity in scores {
+                let tile = tile(card, quantity, false);
+                let certain = tile.options().is_ok_and(|o| o.len() == 1);
+                assert_eq!(certain, tile.problem(0).is_none(), "card {card:?} quantity {quantity:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_scores_map_to_refusals_at_the_limits() {
+        let t = Thresholds::default();
+        let refusal = |tiles: usize, mismatch: f64, runner_up: f64, empty_tiles: usize| {
+            let profile = PROFILES.iter().find(|p| tiles <= p.max_tiles).unwrap();
+            t.layout_problem(&LayoutFit { profile, tiles, mismatch, runner_up, empty_tiles }).map(|(_, r)| r)
         };
-        let t = &self.thresholds;
-        let max_rms = if degrade { t.card_max_rms_low_res } else { t.card_max_rms };
-        if best_rms > max_rms {
-            let m = format!("best match {} {} {} rms {best_rms:.1}", best_ref.name, best_ref.set, best_ref.number);
-            return (tile, Some(TileError::Card(m)));
-        }
-        if let Some(c) = &competitor
-            && c.rms < best_rms * t.card_min_ratio
-        {
-            let m = format!(
-                "{} {} {} ({best_rms:.1}) vs {} {} {} ({:.1})",
-                best_ref.name, best_ref.set, best_ref.number, c.name, c.set, c.number, c.rms
-            );
-            return (tile, Some(TileError::Card(m)));
-        }
-        if qty_rms > t.qty_max_rms || qty_runner_up_rms < qty_rms * t.qty_min_ratio {
-            let m = format!("best {qty} ({qty_rms:.1}), next {} ({qty_runner_up_rms:.1})", ranked[1].0);
-            return (tile, Some(TileError::Quantity(m)));
-        }
-        (tile, None)
+        assert_eq!(refusal(40, 0.05, 0.9, 0), None);
+        assert_eq!(refusal(40, 0.05f64.next_up(), 0.9, 0), Some(Refusal::NotADeck));
+        assert_eq!(refusal(40, 0.0, 0.003, 0), None);
+        assert_eq!(refusal(40, 0.0, 0.003f64.next_down(), 0), Some(Refusal::NotADeck));
+        assert_eq!(refusal(40, 0.0, 0.9, 1), Some(Refusal::NotADeck));
+        assert_eq!(refusal(41, 0.0, 0.9, 0), Some(Refusal::TooManyCards));
     }
 }
