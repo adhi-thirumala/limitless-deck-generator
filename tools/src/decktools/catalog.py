@@ -19,9 +19,9 @@ from pathlib import Path
 from .limitless import INT_LANGS, Limitless, ListedCard
 
 
-def _download_all(client: Limitless, jobs: list[tuple[str, Path]], workers: int) -> int:
-    def fetch(job: tuple[str, Path]) -> bool:
-        url, dest = job
+def _download_all(client: Limitless, jobs: dict[Path, str], workers: int) -> int:
+    def fetch(job: tuple[Path, str]) -> bool:
+        dest, url = job
         if dest.exists():
             return True
         body = client.download(url)
@@ -35,7 +35,7 @@ def _download_all(client: Limitless, jobs: list[tuple[str, Path]], workers: int)
 
     missing = 0
     with ThreadPoolExecutor(workers) as pool:
-        for i, ok in enumerate(pool.map(fetch, jobs), 1):
+        for i, ok in enumerate(pool.map(fetch, jobs.items()), 1):
             missing += not ok
             if i % 500 == 0:
                 print(f"  images {i}/{len(jobs)}", file=sys.stderr)
@@ -64,7 +64,7 @@ def build(out: Path, sets: list[str] | None, langs: list[str], workers: int) -> 
     try:
         set_codes = sets or client.international_sets()
         cards: dict[tuple[str, str], dict] = {}
-        jobs: list[tuple[str, Path]] = []
+        jobs: dict[Path, str] = {}  # keyed by file: set listings can repeat cards
         for i, code in enumerate(set_codes, 1):
             for lang in langs:
                 listed = _listing(client, out, code, lang)
@@ -83,7 +83,7 @@ def build(out: Path, sets: list[str] | None, langs: list[str], workers: int) -> 
                         continue  # listed only in a translation; no English export name
                     rel = Path("images") / lang / card.set / card.image_sm.rsplit("/", 1)[1]
                     cards[key]["images"][lang] = rel.as_posix()
-                    jobs.append((card.image_sm, out / rel))
+                    jobs[out / rel] = card.image_sm
             print(f"[{i}/{len(set_codes)}] {code}: {len(cards)} cards so far", file=sys.stderr)
 
         out.mkdir(parents=True, exist_ok=True)
