@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Data, Effect } from "effect";
 
 /**
  * The full-size version of a pbs.twimg.com photo URL, whichever size was asked for.
@@ -14,12 +14,12 @@ export function fullSizeUrl(clicked: string): string {
   return url.href;
 }
 
-export class DownloadError extends Schema.TaggedError<DownloadError>()("DownloadError", {
-  url: Schema.String,
+export class DownloadError extends Data.TaggedError("DownloadError")<{
+  readonly url: string;
   /** Missing when there was no answer at all. */
-  status: Schema.optional(Schema.Number),
-  cause: Schema.optional(Schema.Defect()),
-}) {}
+  readonly status?: number;
+  readonly cause?: unknown;
+}> {}
 
 const download = Effect.fn("download")(function* (url: string) {
   // One promise for headers and body, so an interruption aborts either.

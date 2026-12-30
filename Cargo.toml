@@ -12,3 +12,13 @@ debug = 1
 # Shipped inside the extension; with debug info the file is 17 MB.
 [profile.release.package.deck-wasm]
 strip = true
+
+# Shipped inside the extension: single-unit fat LTO, no debug info or symbols.
+[profile.wasm]
+inherits = "release"
+opt-level = 3
+debug = false
+strip = true
+lto = "fat"
+codegen-units = 1
+panic = "abort"

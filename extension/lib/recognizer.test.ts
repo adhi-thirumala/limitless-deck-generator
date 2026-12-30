@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { ManagedRuntime } from "effect";
-import type { Line } from "./deck";
+import { Cause, ManagedRuntime } from "effect";
+import { formatDeck, type Line } from "./deck";
 import { Recognizer, RecognizerError } from "./recognizer";
 
 const ROOT = join(import.meta.dir, "../..");
@@ -111,12 +111,41 @@ async function index(name: string, cards: { name: string; tile: number }[]): Pro
   return Bun.file(out).bytes();
 }
 
-function recognizer(cards: () => Promise<Uint8Array>, loadWasm = async () => wasm) {
+function chunks(...parts: Uint8Array[]) {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const part of parts) controller.enqueue(part);
+      controller.close();
+    },
+  });
+}
+
+function recognizer(
+  cards: (signal: AbortSignal) => Promise<Uint8Array | ReadableStream<Uint8Array>>,
+  size = allCards.length,
+  loadWasm: () => Promise<Response | Uint8Array> = async () => wasm,
+) {
   const load = { wasm: mock(loadWasm), cards: mock(cards) };
-  const runtime = ManagedRuntime.make(Recognizer.layer(load));
+  const runtime = ManagedRuntime.make(
+    Recognizer.layer({
+      wasm: load.wasm,
+      cards: {
+        size,
+        async open(signal) {
+          const data = await load.cards(signal);
+          return data instanceof Uint8Array ? chunks(data) : data;
+        },
+      },
+    }),
+  );
   return {
     load,
+    warm: () => runtime.runPromise(Recognizer.use((r) => r.warm)),
     read: (image: Uint8Array) => runtime.runPromise(Recognizer.use((r) => r.read(image))),
+    readUntilCancelled: async (image: Uint8Array, signal: AbortSignal) => {
+      const exit = await runtime.runPromiseExit(Recognizer.use((r) => r.read(image)), { signal });
+      expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    },
     format: (lines: Line[]) => runtime.runPromise(Recognizer.use((r) => r.format(lines))),
   };
 }
@@ -133,10 +162,10 @@ const line = (qty: number, name: string, set: string, number: string, category: 
 beforeAll(async () => {
   work = mkdtempSync(join(tmpdir(), "recognizer-"));
   await run(["cargo", "build", "--release", "-p", "deckrec"]);
-  await run(["cargo", "build", "--release", "-p", "deck-wasm", "--target", "wasm32-unknown-unknown"], {
+  await run(["cargo", "build", "--profile", "wasm", "-p", "deck-wasm", "--target", "wasm32-unknown-unknown"], {
     RUSTFLAGS: "-C target-feature=+simd128",
   });
-  wasm = await Bun.file(join(ROOT, "target/wasm32-unknown-unknown/release/deck_wasm.wasm")).bytes();
+  wasm = await Bun.file(join(ROOT, "target/wasm32-unknown-unknown/wasm/deck_wasm.wasm")).bytes();
   slopbox = await Bun.file(join(ROOT, "slopbox.png")).bytes();
   deck = decodePng(slopbox);
   allCards = await index("all", RECTS.map((_, tile) => ({ name: `Card ${tile}`, tile })));
@@ -167,7 +196,8 @@ describe("read", () => {
 
   test("offers both cards when two names match equally well", async () => {
     const cards = RECTS.map((_, tile) => ({ name: `Card ${tile}`, tile }));
-    const { read } = recognizer(() => index("twins", [...cards, { name: "Twin", tile: 12 }]));
+    const twins = await index("twins", [...cards, { name: "Twin", tile: 12 }]);
+    const { read } = recognizer(async () => twins, twins.length);
     const result = await read(slopbox);
     if (result.outcome !== "deck") throw new Error(result.reason);
     expect(result.tiles.map((t) => t.options.length)).toEqual(QUANTITIES.map((_, i) => (i === 12 ? 2 : 1)));
@@ -176,12 +206,14 @@ describe("read", () => {
 
   test("refuses the deck when one card is unknown", async () => {
     const known = RECTS.map((_, tile) => ({ name: `Card ${tile}`, tile })).slice(1);
-    const { read } = recognizer(() => index("missing", known));
+    const missing = await index("missing", known);
+    const { read } = recognizer(async () => missing, missing.length);
     expect(await read(slopbox)).toEqual({ outcome: "refused", reason: "unreadable_card" });
   });
 
   test("refuses other images without loading card data", async () => {
-    const { read, load } = recognizer(noCards);
+    const { warm, read, load } = recognizer(noCards);
+    await warm();
     const [w, h] = [1280, 720];
     const gradient = encodePng({ w, h, rgb: Uint8Array.from({ length: w * h * 3 }, (_, i) => i >> 12) });
     const square = await Bun.file(join(ROOT, "crates/deck-core/assets/badges/4.png")).bytes();
@@ -191,6 +223,43 @@ describe("read", () => {
     expect(await read(new Uint8Array())).toEqual({ outcome: "refused", reason: "bad_image" });
     expect(await read(slopbox.subarray(0, 100_000))).toEqual({ outcome: "refused", reason: "bad_image" });
     expect(load.cards).not.toHaveBeenCalled();
+  });
+
+  test("interrupts a warm read at a yield without reloading the index", async () => {
+    const { read, readUntilCancelled, load } = recognizer(async () => allCards);
+    const expected = await read(slopbox);
+    const cancel = new AbortController();
+    const pending = readUntilCancelled(slopbox, cancel.signal);
+    queueMicrotask(() => cancel.abort());
+    await pending;
+    expect(await read(garbage)).toEqual({ outcome: "refused", reason: "bad_image" });
+    expect(await read(slopbox)).toEqual(expected);
+    expect(load.cards).toHaveBeenCalledTimes(1);
+  });
+
+  test("cancels a partial stream and lets the next read load the index", async () => {
+    const started = Promise.withResolvers<void>();
+    const cancelled = Promise.withResolvers<void>();
+    const partial = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(allCards.subarray(0, 100));
+      },
+      pull() {
+        started.resolve();
+      },
+      cancel() {
+        cancelled.resolve();
+      },
+    });
+    const answers = [partial, chunks(allCards.subarray(0, 13), allCards.subarray(13))];
+    const { read, readUntilCancelled } = recognizer(async () => answers.shift()!);
+    const cancel = new AbortController();
+    const pending = readUntilCancelled(slopbox, cancel.signal);
+    await started.promise;
+    cancel.abort();
+    await pending;
+    await cancelled.promise;
+    expect((await read(slopbox)).outcome).toBe("deck");
   });
 
   test("does not grow memory when repeated", async () => {
@@ -235,31 +304,77 @@ test("format groups lines into import text without card data", async () => {
   expect(load.cards).not.toHaveBeenCalled();
 });
 
+test("formatDeck matches WASM format across promo sets and interleaved sections", async () => {
+  const { format } = recognizer(noCards);
+  const lines = [
+    line(10, "Grass Energy", "MEE", "9", "energy"),
+    line(2, "Promo SW", "SP", "1", "trainer"),
+    line(1, "Pecharunt", "SVP", "149", "pokemon"),
+    line(3, "Promo SM", "SMP", "2", "pokemon"),
+    line(1, "Promo XY", "XYP", "3", "trainer"),
+    line(2, "Promo BW", "BWP", "4", "energy"),
+    line(1, "Promo HS", "HSP", "5", "pokemon"),
+    line(4, "Ultra Ball", "MEG", "131", "trainer"),
+  ];
+  expect(formatDeck(lines)).toBe(await format(lines));
+  expect(formatDeck([])).toBe(await format([]));
+  expect(formatDeck([line(4, "Ultra Ball", "MEG", "131", "trainer")])).toBe(
+    await format([line(4, "Ultra Ball", "MEG", "131", "trainer")]),
+  );
+});
+
+test("loads WASM via instantiateStreaming when given a Response", async () => {
+  const { read, load } = recognizer(
+    async () => allCards,
+    allCards.length,
+    async () => new Response(wasm as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/wasm" } }),
+  );
+  const result = await read(slopbox);
+  expect(result.outcome).toBe("deck");
+  if (result.outcome === "deck") expect(result.tiles).toHaveLength(QUANTITIES.length);
+  expect(load.wasm).toHaveBeenCalledTimes(1);
+  expect(load.cards).toHaveBeenCalledTimes(1);
+});
+
 describe("after a failure", () => {
   test("retries card data that could not be loaded or is not card data", async () => {
-    const answers = [noCards, async () => garbage, async () => allCards];
+    const answers = [
+      noCards,
+      async () => new Uint8Array(allCards.length),
+      async () => allCards.subarray(0, -1),
+      async () => chunks(allCards, new Uint8Array([1])),
+      async () => allCards,
+    ];
     const { read, load } = recognizer(() => answers.shift()!());
-    await expect(read(slopbox)).rejects.toBeInstanceOf(RecognizerError);
-    await expect(read(slopbox)).rejects.toBeInstanceOf(RecognizerError);
+    for (let i = 0; i < 4; i++) await expect(read(slopbox)).rejects.toBeInstanceOf(RecognizerError);
     expect((await read(slopbox)).outcome).toBe("deck");
-    expect(load.cards).toHaveBeenCalledTimes(3);
+    expect(load.cards).toHaveBeenCalledTimes(5);
   });
 
   test("retries a wasm file that could not be loaded", async () => {
     const answers = [noCards, async () => wasm];
-    const { read } = recognizer(noCards, () => answers.shift()!());
+    const { read } = recognizer(noCards, allCards.length, () => answers.shift()!());
     await expect(read(garbage)).rejects.toBeInstanceOf(RecognizerError);
     expect(await read(garbage)).toEqual({ outcome: "refused", reason: "bad_image" });
   });
 
-  test("replaces a trapped instance", async () => {
-    // Matching against an index without a single card panics inside the wasm.
+  test("rejects an empty index before scoring", async () => {
     const empty = await index("empty", []);
-    const { read, format, load } = recognizer(async () => empty);
-    await expect(read(slopbox)).rejects.toMatchObject({ cause: expect.any(WebAssembly.RuntimeError) });
+    const { read } = recognizer(async () => empty, empty.length);
+    await expect(read(slopbox)).rejects.toBeInstanceOf(RecognizerError);
+    expect(await read(garbage)).toEqual({ outcome: "refused", reason: "bad_image" });
+  });
+
+  test("replaces a trapped instance", async () => {
+    const { read, format, load } = recognizer(async () => allCards);
+    const expected = await read(slopbox);
+    // Negative quantities cannot deserialize into a Rust u32.
+    await expect(format([line(-1, "Pecharunt", "SVP", "149", "pokemon")])).rejects.toMatchObject({
+      cause: expect.any(WebAssembly.RuntimeError),
+    });
     expect(await read(garbage)).toEqual({ outcome: "refused", reason: "bad_image" });
     expect(await format([line(1, "Pecharunt", "SVP", "149", "pokemon")])).toBe("Pokémon: 1\n1 Pecharunt PR-SV 149\n");
-    await expect(read(slopbox)).rejects.toMatchObject({ cause: expect.any(WebAssembly.RuntimeError) });
+    expect(await read(slopbox)).toEqual(expected);
     expect(load.wasm).toHaveBeenCalledTimes(2);
     expect(load.cards).toHaveBeenCalledTimes(2);
   });

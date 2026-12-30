@@ -64,8 +64,8 @@ fn cmd_recognize(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let recognizer = Recognizer::new(index);
-    eprintln!("loaded {} references in {:.1}s", recognizer.index().refs.len(), start.elapsed().as_secs_f64());
+    let mut recognizer = Recognizer::new(index);
+    eprintln!("loaded {} references in {:.1}s", recognizer.index().len(), start.elapsed().as_secs_f64());
 
     let mut status = ExitCode::SUCCESS;
     for path in images {

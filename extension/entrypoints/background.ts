@@ -1,54 +1,49 @@
-import { Context, Effect, FiberHandle, Layer, ManagedRuntime, Schedule } from "effect";
+import { Cause, Effect, Fiber, Schedule } from "effect";
 import { browser } from "wxt/browser";
 import { defineBackground } from "wxt/utils/define-background";
-import type { FormatAnswer, ToBackground, ToOverlay } from "../lib/deck";
-import { downloadImage } from "../lib/image-url";
-import { Recognizer } from "../lib/recognizer";
-
-/**
- * The copy in progress. There is one clipboard, so there is one copy: a newer
- * click interrupts the older one, whichever tab it came from.
- */
-class CurrentCopy extends Context.Service<CurrentCopy, FiberHandle.FiberHandle>()(
-  "copy-decklist/CurrentCopy",
-) {
-  static readonly layer = Layer.effect(CurrentCopy, FiberHandle.make());
-}
+import { type Click, makeCopyOwner } from "../lib/copy-owner";
+import { formatDeck, type PhotoAnswer, type Replaced, type ToBackground, type ToOverlay } from "../lib/deck";
+import { offscreenRecognition } from "../lib/offscreen";
+import { makeRecognition, type Recognition } from "../lib/recognition";
 
 export default defineBackground({
   persistent: false,
   main() {
-    const runtime = ManagedRuntime.make(
-      Layer.merge(
-        CurrentCopy.layer,
-        Recognizer.layer({
-          wasm: () => readOwnFile("/deck.wasm"),
-          cards: () => readOwnFile("/cards.bin"),
-        }),
-      ),
-    );
+    const recognition = import.meta.env.CHROME ? offscreenRecognition : makeRecognition();
+    const copies = makeCopyOwner(lastClick, async (lines) => formatDeck(lines));
 
     browser.runtime.onInstalled.addListener(createMenu);
     // Safari forgets menu items when it quits.
     browser.runtime.onStartup.addListener(createMenu);
 
     browser.contextMenus.onClicked.addListener((info, tab) => {
-      const copy = copyDecklist(info.srcUrl!, tab!.id!);
-      runtime.runFork(CurrentCopy.use((current) => FiberHandle.run(current, copy)));
+      const tabId = tab!.id!;
+      const { generation, signal, previous } = copies.begin(tabId);
+      previous.then(dismissPrevious, (cause) => Effect.runFork(Effect.logError(cause)));
+      Effect.runFork(copyDecklist(recognition, info.srcUrl!, tabId, generation), { signal });
     });
 
     browser.runtime.onMessage.addListener((message: ToBackground, _sender, sendResponse) => {
-      runtime.runPromise(format(message)).then(sendResponse);
+      copies.answer(message).then(sendResponse, (cause) => {
+        Effect.runFork(Effect.logError(cause));
+        sendResponse(null);
+      });
       return true; // Chrome only waits for an async answer when told to.
     });
   },
 });
 
 const copyDecklist = Effect.fn("copyDecklist")(
-  function* (clickedUrl: string, tabId: number) {
+  function* (recognition: Recognition, clickedUrl: string, tabId: number, generation: string) {
+    const read = Effect.tryPromise((signal) => recognition.read(clickedUrl, signal)).pipe(
+      Effect.tapError((error) => Effect.logError(error)),
+      Effect.catch(() => Effect.succeed<PhotoAnswer>({ type: "failed", reason: "internal" })),
+    );
+    // Start reading while the browser grants tab access and injects the overlay.
+    const pending = yield* Effect.forkChild(read);
     yield* injectOverlay(tabId);
     const port = yield* Effect.acquireRelease(
-      Effect.sync(() => browser.tabs.connect(tabId, { frameId: 0 })),
+      Effect.sync(() => browser.tabs.connect(tabId, { frameId: 0, name: generation })),
       (port) => Effect.sync(() => port.disconnect()),
     );
     const closed = Effect.callback<undefined>((resume) => {
@@ -56,14 +51,14 @@ const copyDecklist = Effect.fn("copyDecklist")(
     });
     const send = (message: ToOverlay) => Effect.sync(() => port.postMessage(message));
 
-    const answer = yield* readPhoto(clickedUrl).pipe(
+    const answer = yield* Fiber.join(pending).pipe(
       Effect.raceFirst(closed),
-      Effect.onInterrupt(() => send({ type: "replaced" })),
+      Effect.onInterrupt(() => send({ type: "replaced", generation })),
     );
-    if (answer) yield* send(answer);
+    if (answer) yield* send({ ...answer, generation });
   },
   Effect.scoped,
-  Effect.catchCause((cause) => Effect.logError(cause)),
+  Effect.catchCause((cause) => (Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError(cause))),
 );
 
 /**
@@ -75,28 +70,41 @@ const injectOverlay = (tabId: number) =>
     browser.scripting.executeScript({ target: { tabId }, files: ["/content-scripts/overlay.js"] }),
   ).pipe(Effect.retry({ schedule: Schedule.spaced("100 millis"), times: 5 }));
 
-const readPhoto = Effect.fn("readPhoto")(
-  function* (clickedUrl: string) {
-    const image = yield* downloadImage(clickedUrl);
-    const read = yield* Recognizer.use((recognizer) => recognizer.read(image.bytes));
-    return { type: "read", imageUrl: image.url, read } as ToOverlay;
-  },
-  Effect.tapError((error) => Effect.logError(error)),
-  Effect.catchTags({
-    DownloadError: () => Effect.succeed<ToOverlay>({ type: "failed", reason: "download" }),
-    TimeoutError: () => Effect.succeed<ToOverlay>({ type: "failed", reason: "download" }),
-    RecognizerError: () => Effect.succeed<ToOverlay>({ type: "failed", reason: "internal" }),
-  }),
-);
+/** Questions and blocked writes can outlive the read port. */
+function dismissPrevious(click: Click | undefined) {
+  if (!click) return;
+  const message: Replaced = { type: "replaced", generation: click.generation };
+  browser.tabs.sendMessage(click.tabId, message, { frameId: 0 }).catch(() => {
+    // The previous tab may already have navigated or closed.
+  });
+}
 
-/** Always answers; without one the overlay would wait forever. */
-const format = Effect.fn("format")(
-  function* ({ lines, answered }: ToBackground) {
-    if (answered) yield* FiberHandle.clear(yield* CurrentCopy);
-    return yield* Recognizer.use((recognizer) => recognizer.format(lines));
-  },
-  Effect.catchCause((cause) => Effect.logError(cause).pipe(Effect.as<FormatAnswer>(null))),
-);
+// Keep only the last generation and tab, never a photo URL or the deck. IndexedDB
+// survives an idle worker stopping and needs no extension storage permission.
+let database: Promise<IDBDatabase> | undefined;
+
+async function lastClick(next?: Click): Promise<Click | undefined> {
+  if (!database) {
+    const ready = Promise.withResolvers<IDBDatabase>();
+    const open = indexedDB.open("copy-decklist", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("clicks");
+    open.onsuccess = () => ready.resolve(open.result);
+    open.onerror = () => {
+      database = undefined;
+      ready.reject(open.error);
+    };
+    database = ready.promise;
+  }
+  const db = await database;
+  const tx = db.transaction("clicks", next ? "readwrite" : "readonly");
+  const clicks = tx.objectStore("clicks");
+  const previous = clicks.get("last");
+  if (next) clicks.put(next, "last");
+  const done = Promise.withResolvers<Click | undefined>();
+  tx.oncomplete = () => done.resolve(previous.result);
+  tx.onabort = () => done.reject(tx.error);
+  return done.promise;
+}
 
 async function createMenu() {
   await browser.contextMenus.removeAll(); // browser updates also fire onInstalled, with the item still there
@@ -106,9 +114,4 @@ async function createMenu() {
     contexts: ["image"],
     targetUrlPatterns: ["https://pbs.twimg.com/media/*"],
   });
-}
-
-async function readOwnFile(path: string): Promise<Uint8Array> {
-  const response = await fetch(path);
-  return new Uint8Array(await response.arrayBuffer());
 }

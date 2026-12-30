@@ -26,25 +26,60 @@ export type DeckRead =
   | { outcome: "deck"; tiles: Tile[] }
   | { outcome: "refused"; reason: Refusal };
 
-/**
- * Background -> overlay. Each click opens one port, which carries one answer.
- * A port that closes without an answer means the background stopped; the
- * overlay closes the port to cancel the work.
- */
-export type ToOverlay =
+export type PhotoAnswer =
   | { type: "read"; imageUrl: string; read: DeckRead }
-  | { type: "failed"; reason: "download" | "internal" }
-  | { type: "replaced" }; // by a newer click, in this tab or another
+  | { type: "failed"; reason: "download" | "internal" };
 
-/**
- * Overlay -> background, answered with the import text, or null if that failed.
- * Not sent over the port: answering a question can take longer than the
- * browser keeps an idle background, and a message starts it again.
- */
-export type ToBackground = {
-  type: "format";
-  lines: readonly Line[];
-  /** The user just picked a card. That is newer than any click still being copied, so it wins. */
-  answered: boolean;
-};
-export type FormatAnswer = string | null;
+export type Replaced = { type: "replaced"; generation: string };
+
+/** Each click opens a port named for its generation. Closing it cancels the read. */
+export type ToOverlay = (PhotoAnswer & { generation: string }) | Replaced;
+
+/** A message wakes the background if it stopped while the user was answering. */
+export type ToBackground =
+  | { type: "format"; generation: string; lines: readonly Line[] }
+  | { type: "check"; generation: string };
+
+export type Formatted = { type: "formatted"; generation: string; text: string };
+export type FormatAnswer = Formatted | Replaced | null;
+
+const SECTIONS: readonly (readonly [Card["category"], string])[] = [
+  ["pokemon", "Pokémon"],
+  ["trainer", "Trainer"],
+  ["energy", "Energy"],
+];
+
+function importSetCode(set: string): string {
+  switch (set) {
+    case "SVP":
+      return "PR-SV";
+    case "SP":
+      return "PR-SW";
+    case "SMP":
+      return "PR-SM";
+    case "XYP":
+      return "PR-XY";
+    case "BWP":
+      return "PR-BLW";
+    case "HSP":
+      return "PR-HS";
+    default:
+      return set;
+  }
+}
+
+/** PTCGL-style import text; matches `deck_core::export::ptcgl_text`. */
+export function formatDeck(lines: readonly Line[]): string {
+  let out = "";
+  for (const [category, title] of SECTIONS) {
+    let total = 0;
+    let body = "";
+    for (const { qty, card } of lines) {
+      if (card.category !== category) continue;
+      total += qty;
+      body += `${qty} ${card.name} ${importSetCode(card.set)} ${card.number}\n`;
+    }
+    if (body) out += `${title}: ${total}\n${body}`;
+  }
+  return out;
+}

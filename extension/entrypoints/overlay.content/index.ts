@@ -1,6 +1,7 @@
-import { Effect, FiberHandle } from "effect";
+import { Cause, Effect, FiberHandle } from "effect";
 import type { Browser } from "wxt/browser";
-import type { FormatAnswer, Line, Tile, ToBackground, ToOverlay } from "../../lib/deck";
+import { writeClipboard } from "../../lib/copy-owner";
+import { formatDeck, type Line, type Replaced, type Tile, type ToOverlay } from "../../lib/deck";
 import { createView, type View } from "./view";
 
 export default defineContentScript({
@@ -17,13 +18,25 @@ export default defineContentScript({
 const overlay = Effect.gen(function* () {
   // Whatever runs in this handle owns the panel. A newer click and closing the
   // panel both run something else in it, which interrupts the copy at any step.
-  const owner = yield* FiberHandle.make();
-  const own = yield* FiberHandle.runtime(owner)();
-
-  const view = createView({
-    close: () => own(Effect.sync(() => view.render({ kind: "closed" }))),
+  const own = yield* FiberHandle.makeRuntime<never>();
+  let active: string | undefined;
+  const close = () => {
+    active = undefined;
+    own(Effect.sync(() => view.render({ kind: "closed" })));
+  };
+  const view = createView({ close });
+  browser.runtime.onMessage.addListener((message: Replaced) => {
+    if (message.type === "replaced" && message.generation === active) close();
   });
-  browser.runtime.onConnect.addListener((port) => own(copyDeck(view, port)));
+  browser.runtime.onConnect.addListener((port) => {
+    active = port.name;
+    const panel: View = {
+      render(state) {
+        if (active === port.name) view.render(state);
+      },
+    };
+    own(copyDeck(panel, port));
+  });
   yield* Effect.never;
 }).pipe(Effect.scoped);
 
@@ -37,37 +50,50 @@ const copyDeck = Effect.fnUntraced(
     const { imageUrl, read } = answer;
     if (read.outcome === "refused") return view.render({ kind: "problem", problem: read.reason });
     const lines = yield* resolveTiles(view, imageUrl, read.tiles);
-
-    view.render({ kind: "working" });
-    const answered = read.tiles.some(({ options }) => options.length > 1);
-    const text = yield* format({ type: "format", lines, answered });
+    const text = formatDeck(lines);
     const cards = lines.reduce((sum, line) => sum + line.qty, 0);
-    while (!(yield* writeClipboard(text))) {
+    const write = writeClipboard(
+      { type: "formatted", generation: answer.generation, text },
+      (request) => browser.runtime.sendMessage(request),
+      (text) => navigator.clipboard.writeText(text),
+    );
+    while (true) {
+      const outcome = yield* write;
+      if (outcome === "replaced") return view.render({ kind: "closed" });
+      if (outcome === "copied") return view.render({ kind: "copied", text, cards });
       yield* Effect.callback<void>((resume) => {
         view.render({ kind: "blocked", text, cards, copy: () => resume(Effect.void) });
       });
     }
-    view.render({ kind: "copied", text, cards });
   },
   (copy, view) =>
     copy.pipe(
-      Effect.catchCause((cause) =>
-        Effect.logError(cause).pipe(
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+        return Effect.logError(cause).pipe(
           Effect.andThen(Effect.sync(() => view.render({ kind: "problem", problem: "internal" }))),
-        ),
-      ),
+        );
+      }),
     ),
 );
 
 /** The background's one answer. Closing the port tells it to stop working. */
 const receive = (port: Browser.runtime.Port) =>
   Effect.callback<ToOverlay>((resume) => {
-    const lost = () => resume(Effect.succeed({ type: "failed", reason: "internal" }));
-    port.onMessage.addListener((message: ToOverlay) => resume(Effect.succeed(message)));
-    port.onDisconnect.addListener(lost);
+    const finish = (message: ToOverlay) => {
+      window.removeEventListener("pagehide", hidden);
+      resume(Effect.succeed(message));
+    };
+    const lost = () => finish({ type: "failed", generation: port.name, reason: "internal" });
     // A page kept for the Back button loses its port without being told.
-    window.addEventListener("pagehide", (event) => event.persisted && lost(), { once: true });
-    return Effect.sync(() => port.disconnect());
+    const hidden = (event: PageTransitionEvent) => event.persisted && lost();
+    port.onMessage.addListener(finish);
+    port.onDisconnect.addListener(lost);
+    window.addEventListener("pagehide", hidden, { once: true });
+    return Effect.sync(() => {
+      window.removeEventListener("pagehide", hidden);
+      port.disconnect();
+    });
   });
 
 const resolveTiles = Effect.fnUntraced(function* (view: View, imageUrl: string, tiles: Tile[]) {
@@ -89,15 +115,3 @@ const resolveTiles = Effect.fnUntraced(function* (view: View, imageUrl: string, 
   }
   return lines;
 });
-
-const format = (request: ToBackground) =>
-  Effect.tryPromise((): Promise<FormatAnswer> => browser.runtime.sendMessage(request)).pipe(
-    Effect.flatMap(Effect.fromNullishOr),
-  );
-
-/** Whether the browser allowed it. `navigator.clipboard` does not exist on http pages. */
-const writeClipboard = (text: string) =>
-  Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
-    Effect.as(true),
-    Effect.catch(() => Effect.succeed(false)),
-  );

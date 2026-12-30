@@ -8,5 +8,5 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-deck-core = { path = "../deck-core" }
+deck-core = { path = "../deck-core", default-features = false }
 serde_json = "1"

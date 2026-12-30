@@ -1,13 +1,16 @@
 //! Image -> complete deck, or an explicit refusal.
 
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::{Arc, LazyLock, OnceLock};
 
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::export::{self, DeckLine};
-use crate::imageops::{Img, resize};
-use crate::index::{self, CANON_H, CANON_W, Index};
+use crate::imageops::{self, DecodeError, Img, Plan, RgbImg};
+use crate::index::{CANON_H, CANON_W, DESC_LEN, Degrader, Index};
 use crate::layout::{self, Canvas, LayoutFit, Profile};
 
 const BADGES: [&[u8]; 20] = [
@@ -26,6 +29,7 @@ const BADGES: [&[u8]; 20] = [
 /// Largest accepted input dimension; ImgGen exports are 1280x720.
 const MAX_DIMENSION: u32 = 4096;
 const SHORTLIST: usize = 32;
+const BLOCK: usize = 1024;
 
 /// Acceptance thresholds, calibrated on ImgGen renders (see `decktools evaluate`).
 /// Card errors are luma/chroma RMS on a 0..255 scale; quantity errors are RGB RMS.
@@ -184,7 +188,7 @@ pub struct TileResult {
     pub category: String,
     pub lang: String,
     pub card_rms: f32,
-    /// Best candidate with a different card name, if any was shortlisted.
+    /// Best differently named candidate evaluated (always exact when ambiguous).
     pub competitor: Option<Candidate>,
     pub qty_rms: f32,
     pub qty_runner_up_rms: f32,
@@ -266,39 +270,112 @@ pub struct Recognition {
     pub text: Option<String>,
 }
 
+/// Packed opaque pixels of all 20 badge templates for branchless SIMD ranking.
+struct PackedBadges {
+    opaque_idx: Vec<u32>,
+    stride: usize,
+    rgb: Vec<f32>,
+    denom: f32,
+}
+
+impl PackedBadges {
+    fn from_rgba(templates: &[Img], opaque: &[bool]) -> Self {
+        let opaque_idx: Vec<u32> = opaque.iter().enumerate().filter_map(|(i, &o)| o.then_some(i as u32)).collect();
+        let vals = opaque_idx.len() * 3;
+        let stride = vals.next_multiple_of(4);
+        let mut rgb = vec![0.0f32; templates.len() * stride];
+        for (q, t) in templates.iter().enumerate() {
+            let dst = &mut rgb[q * stride..q * stride + vals];
+            for (k, &idx) in opaque_idx.iter().enumerate() {
+                let s = idx as usize * 4;
+                dst[k * 3] = t.px[s];
+                dst[k * 3 + 1] = t.px[s + 1];
+                dst[k * 3 + 2] = t.px[s + 2];
+            }
+        }
+        Self { opaque_idx, stride, rgb, denom: vals as f32 }
+    }
+
+    /// Top two `(quantity, rms)` matches (best, runner_up).
+    fn top2(&self, observed: &Img) -> ((u32, f32), (u32, f32)) {
+        // Largest badge is 39x45; gather opaque observed pixels once for contiguous 4-wide SIMD.
+        let mut obs_buf = [0.0f32; 39 * 45 * 3 + 3];
+        let obs = &mut obs_buf[..self.stride];
+        for (k, &idx) in self.opaque_idx.iter().enumerate() {
+            let s = idx as usize * 3;
+            obs[k * 3] = observed.px[s];
+            obs[k * 3 + 1] = observed.px[s + 1];
+            obs[k * 3 + 2] = observed.px[s + 2];
+        }
+        let obs_chunks = obs.as_chunks::<4>().0;
+        let mut best = (0u32, f32::INFINITY);
+        let mut second = (0u32, f32::INFINITY);
+        for q in 0..BADGES.len() {
+            let tmpl = &self.rgb[q * self.stride..(q + 1) * self.stride];
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for (a, b) in obs_chunks.iter().zip(tmpl.as_chunks::<4>().0) {
+                let d0 = a[0] - b[0];
+                let d1 = a[1] - b[1];
+                let d2 = a[2] - b[2];
+                let d3 = a[3] - b[3];
+                s0 += d0 * d0;
+                s1 += d1 * d1;
+                s2 += d2 * d2;
+                s3 += d3 * d3;
+            }
+            let sum = (s0 + s1) + (s2 + s3);
+            if sum < best.1 {
+                second = best;
+                best = (q as u32 + 1, sum);
+            } else if sum < second.1 {
+                second = (q as u32 + 1, sum);
+            }
+        }
+        ((best.0, (best.1 / self.denom).sqrt()), (second.0, (second.1 / self.denom).sqrt()))
+    }
+}
+
 struct BadgeSet {
     w: usize,
     h: usize,
-    /// Per quantity: premultiplied RGBA template.
+    /// Per quantity: premultiplied RGBA template (retained for resizing/degradation).
     templates: Vec<Img>,
     /// Pixels fully covered by every template (independent of the card below).
     opaque: Vec<bool>,
+    packed: PackedBadges,
 }
 
-impl BadgeSet {
-    fn new(w: usize, h: usize) -> Self {
-        let templates: Vec<Img> = BADGES
-            .iter()
-            .map(|bytes| {
-                let rgba = Img::premultiplied_rgba(&image::load_from_memory(bytes).expect("embedded badge"));
-                if (rgba.w, rgba.h) == (w, h) { rgba } else { resize(&rgba, w, h) }
-            })
-            .collect();
-        let opaque = (0..w * h).map(|i| templates.iter().all(|t| t.px[i * 4 + 3] >= 254.0)).collect();
-        Self { w, h, templates, opaque }
-    }
+static LARGE_BADGES: LazyLock<BadgeSet> = LazyLock::new(|| {
+    let templates: Vec<Img> = BADGES
+        .iter()
+        .map(|bytes| imageops::decode_png_premultiplied_rgba(bytes).expect("embedded badge"))
+        .collect();
+    let (w, h) = (39, 45);
+    debug_assert!(templates.iter().all(|t| (t.w, t.h) == (w, h)));
+    let opaque: Vec<bool> = (0..w * h).map(|i| templates.iter().all(|t| t.px[i * 4 + 3] >= 254.0)).collect();
+    let packed = PackedBadges::from_rgba(&templates, &opaque);
+    BadgeSet { w, h, templates, opaque, packed }
+});
 
-    /// Templates as they look after the input was scaled by (sx, sy): blurred
+static SMALL_BADGES: LazyLock<BadgeSet> = LazyLock::new(|| {
+    let large = &*LARGE_BADGES;
+    let (w, h) = (33, 38);
+    let xt = Plan::new(0.0, large.w as f64, w, large.w);
+    let yt = Plan::new(0.0, large.h as f64, h, large.h);
+    let templates: Vec<Img> = large.templates.iter().map(|t| imageops::resample_with_plans(t, &xt, &yt)).collect();
+    let opaque: Vec<bool> = (0..w * h).map(|i| templates.iter().all(|t| t.px[i * 4 + 3] >= 254.0)).collect();
+    let packed = PackedBadges::from_rgba(&templates, &opaque);
+    BadgeSet { w, h, templates, opaque, packed }
+});
+
+impl BadgeSet {
+    /// Templates as they look after the input was scaled to `lw` x `lh`: blurred
     /// down to that resolution and back. Opaque pixels near the badge edge
-    /// now mix with the card below, so the opaque mask is eroded accordingly.
-    fn degraded(&self, sx: f64, sy: f64) -> Self {
-        let lw = ((self.w as f64 * sx).round() as usize).max(1);
-        let lh = ((self.h as f64 * sy).round() as usize).max(1);
-        let templates = self.templates.iter().map(|t| resize(&resize(t, lw, lh), self.w, self.h)).collect();
-        let r = (1.0 / sx.min(sy)).ceil() as isize;
+    /// now mix with the card below, so the opaque mask is eroded by radius `r`.
+    fn degraded(&self, lw: usize, lh: usize, r: isize) -> PackedBadges {
         let (w, h) = (self.w as isize, self.h as isize);
-        let opaque = (0..self.w * self.h)
-            .map(|i| {
+        let opaque_idx: Vec<u32> = (0..self.w * self.h)
+            .filter(|&i| {
                 let (x, y) = ((i % self.w) as isize, (i / self.w) as isize);
                 (-r..=r).all(|dy| {
                     (-r..=r).all(|dx| {
@@ -307,75 +384,1102 @@ impl BadgeSet {
                     })
                 })
             })
+            .map(|i| i as u32)
             .collect();
-        Self { w: self.w, h: self.h, templates, opaque }
-    }
-
-    /// (quantity, rms) sorted by error.
-    fn rank(&self, observed: &Img) -> Vec<(u32, f32)> {
-        let mut ranked: Vec<(u32, f32)> = self
-            .templates
-            .iter()
-            .enumerate()
-            .map(|(q, t)| {
-                let (mut sum, mut n) = (0.0f32, 0usize);
-                for i in 0..self.w * self.h {
-                    if self.opaque[i] {
-                        for ch in 0..3 {
-                            let d = observed.px[i * 3 + ch] - t.px[i * 4 + ch];
-                            sum += d * d;
-                        }
-                        n += 3;
-                    }
-                }
-                (q as u32 + 1, (sum / n as f32).sqrt())
-            })
-            .collect();
-        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
-        ranked
+        let px = Plan::round_trip(self.w, lw);
+        let py = Plan::round_trip(self.h, lh);
+        let mut tmp = vec![0.0f32; self.h * self.w * 3];
+        let mut out = vec![0.0f32; self.h * self.w * 3];
+        let vals = opaque_idx.len() * 3;
+        let stride = vals.next_multiple_of(4);
+        let mut rgb = vec![0.0f32; self.templates.len() * stride];
+        for (q, t) in self.templates.iter().enumerate() {
+            imageops::resample_rgba_to_rgb_into(t, &px, &py, &mut tmp, &mut out);
+            let dst = &mut rgb[q * stride..q * stride + vals];
+            for (k, &idx) in opaque_idx.iter().enumerate() {
+                let s = idx as usize * 3;
+                dst[k * 3] = out[s];
+                dst[k * 3 + 1] = out[s + 1];
+                dst[k * 3 + 2] = out[s + 2];
+            }
+        }
+        PackedBadges { opaque_idx, stride, rgb, denom: vals as f32 }
     }
 }
 
 pub struct Recognizer {
     index: Index,
-    large_badges: BadgeSet,
-    small_badges: BadgeSet,
+    descriptors: HashMap<usize, OnceLock<Vec<u8>>>,
+    degraded_badges: Option<((usize, usize, usize, isize), Arc<PackedBadges>)>,
     pub thresholds: Thresholds,
 }
 
-fn decode(bytes: &[u8]) -> Result<Img, InputError> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| InputError::Decode(e.to_string()))?;
-    let (w, h) = reader.into_dimensions().map_err(|e| InputError::Decode(e.to_string()))?;
-    if w > MAX_DIMENSION || h > MAX_DIMENSION {
-        return Err(InputError::TooLarge(w, h));
-    }
-    let decoded = image::load_from_memory(bytes).map_err(|e| InputError::Decode(e.to_string()))?;
-    Ok(Img::rgb(&decoded))
+fn decode(bytes: &[u8]) -> Result<RgbImg, InputError> {
+    imageops::decode_rgb_u8(bytes, MAX_DIMENSION).map_err(|e| match e {
+        DecodeError::Decode(msg) => InputError::Decode(msg),
+        DecodeError::TooLarge(w, h) => InputError::TooLarge(w, h),
+    })
 }
 
-fn deck_layout<'a>(img: &'a Img, t: &Thresholds) -> Result<(Canvas<'a>, LayoutFit), Refusal> {
-    let canvas = Canvas::new(img).ok_or(Refusal::NotADeck)?;
-    let fit = layout::fit(&canvas);
-    match t.layout_problem(&fit) {
-        Some((_, refusal)) => Err(refusal),
-        None => Ok((canvas, fit)),
+/// The index and the last deck's descriptor cache outlive individual reads.
+pub struct DeckReader {
+    recognizer: Option<Recognizer>,
+    job: Job,
+}
+
+impl Default for DeckReader {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Whether the image is a complete deck export; needs no card data.
-pub fn check_layout(bytes: &[u8], t: &Thresholds) -> Result<(), Refusal> {
-    let img = decode(bytes).map_err(|_| Refusal::BadImage)?;
-    deck_layout(&img, t).map(|_| ())
+pub enum ReadStep {
+    More,
+    NeedsCards,
+    Done(DeckRead),
+}
+
+#[derive(Default)]
+enum Job {
+    #[default]
+    Idle,
+    Fit(RgbImg),
+    Sample(PreparedDeck, Vec<Vec<u8>>),
+    Scan(PreparedDeck, Scan),
+    Score(PreparedDeck, Candidates, Vec<Tile>),
+}
+
+struct PreparedDeck {
+    img: RgbImg,
+    fit: LayoutFit,
+}
+
+impl PreparedDeck {
+    fn canvas(&self) -> Canvas<'_> {
+        Canvas::new(&self.img).expect("checked canvas")
+    }
+}
+
+impl DeckReader {
+    pub const fn new() -> Self {
+        Self { recognizer: None, job: Job::Idle }
+    }
+
+    /// Start a new read, replacing any unfinished image before decoding this one.
+    pub fn read(&mut self, bytes: &[u8]) -> ReadStep {
+        self.cancel();
+        match decode(bytes) {
+            Ok(img) => {
+                self.job = Job::Fit(img);
+                ReadStep::More
+            }
+            Err(_) => ReadStep::Done(DeckRead::Refused { reason: Refusal::BadImage }),
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.job = Job::Idle;
+    }
+
+    /// Resume a checked layout after `NeedsCards`.
+    pub fn load_cards(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        if self.recognizer.is_some() || !matches!(self.job, Job::Sample(..)) {
+            return Err(std::io::Error::other("card data was not requested"));
+        }
+        let pending = std::mem::take(&mut self.job);
+        let index = Index::from_bytes(bytes)?;
+        if index.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "index has no cards"));
+        }
+        self.recognizer = Some(Recognizer::new(index));
+        self.job = pending;
+        Ok(())
+    }
+
+    /// Advance once after `More` or a successful `load_cards`. The first
+    /// unreadable tile decides the refusal, in the same order as the CLI.
+    pub fn step(&mut self) -> ReadStep {
+        match std::mem::take(&mut self.job) {
+            Job::Idle => panic!("expected a pending read"),
+            Job::Fit(img) => {
+                let Some(canvas) = Canvas::new(&img) else {
+                    return ReadStep::Done(DeckRead::Refused { reason: Refusal::NotADeck });
+                };
+                let fit = layout::fit(&canvas);
+                if let Some((_, reason)) = Thresholds::default().layout_problem(&fit) {
+                    return ReadStep::Done(DeckRead::Refused { reason });
+                }
+                let queries = Vec::with_capacity(fit.tiles);
+                self.job = Job::Sample(PreparedDeck { img, fit }, queries);
+                if self.recognizer.is_none() {
+                    return ReadStep::NeedsCards;
+                }
+            }
+            Job::Sample(deck, mut queries) => {
+                let Some(recognizer) = &self.recognizer else {
+                    self.job = Job::Sample(deck, queries);
+                    return ReadStep::NeedsCards;
+                };
+                let canvas = deck.canvas();
+                let end = (queries.len() + 5).min(deck.fit.tiles);
+                queries.extend((queries.len()..end).map(|i| query(&canvas, deck.fit.profile, i)));
+                self.job = if end == deck.fit.tiles {
+                    Job::Scan(deck, Scan::new(&recognizer.index, queries))
+                } else {
+                    Job::Sample(deck, queries)
+                };
+            }
+            Job::Scan(deck, mut scan) => {
+                let recognizer = self.recognizer.as_mut().expect("loaded index");
+                self.job = if scan.advance(&recognizer.index, 3) {
+                    let candidates = recognizer.prepare(&deck.canvas(), deck.fit.profile, scan);
+                    let tiles = Vec::with_capacity(deck.fit.tiles);
+                    Job::Score(deck, candidates, tiles)
+                } else {
+                    Job::Scan(deck, scan)
+                };
+            }
+            Job::Score(deck, candidates, mut tiles) => {
+                let recognizer = self.recognizer.as_ref().expect("loaded index");
+                let profile = deck.fit.profile;
+                let i = tiles.len();
+                let tile = recognizer.tile(&deck.canvas(), profile, &candidates, i);
+                let options = match tile.options() {
+                    Ok(options) => options,
+                    Err(reason) => return ReadStep::Done(DeckRead::Refused { reason }),
+                };
+                let (x, y) = profile.tile_origin(i);
+                let rect = Rect { x, y, w: profile.tile_w, h: profile.tile_h };
+                tiles.push(Tile { rect, options });
+                if tiles.len() == deck.fit.tiles {
+                    return ReadStep::Done(DeckRead::Deck { tiles });
+                }
+                self.job = Job::Score(deck, candidates, tiles);
+            }
+        }
+        ReadStep::More
+    }
+}
+
+fn query(canvas: &Canvas, profile: &Profile, i: usize) -> Vec<u8> {
+    let (x, y) = profile.tile_origin(i);
+    let (w, h) = (profile.tile_w as f64, profile.tile_h as f64);
+    canvas.sample_desc(x as f64, y as f64, w, h)
+}
+
+/// Fixed-capacity running top-`SHORTLIST` smallest `(distance, ref_idx)` pairs.
+/// Ordering by packed `(d, ref_idx)` makes merging associative and commutative,
+/// so results are deterministic across yield boundaries and parallel blocks.
+#[derive(Clone)]
+struct TopK {
+    /// Max distance currently in a full heap, or `u32::MAX` until `len == SHORTLIST`.
+    worst_d: u32,
+    len: usize,
+    /// Binary max-heap of `((d as u64) << 32) | (ref_idx as u64)`.
+    heap: [u64; SHORTLIST],
+}
+
+impl TopK {
+    fn new() -> Self {
+        Self { worst_d: u32::MAX, len: 0, heap: [0; SHORTLIST] }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, d: u32, ref_idx: usize) {
+        if d <= self.worst_d {
+            self.insert(d, ref_idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert(&mut self, d: u32, ref_idx: usize) {
+        debug_assert!(ref_idx <= u32::MAX as usize);
+        let key = ((d as u64) << 32) | (ref_idx as u64);
+        if self.len < SHORTLIST {
+            let mut i = self.len;
+            self.len += 1;
+            while i > 0 {
+                let p = (i - 1) >> 1;
+                if self.heap[p] >= key {
+                    break;
+                }
+                self.heap[i] = self.heap[p];
+                i = p;
+            }
+            self.heap[i] = key;
+            if self.len == SHORTLIST {
+                self.worst_d = (self.heap[0] >> 32) as u32;
+            }
+        } else if key < self.heap[0] {
+            let mut i = 0;
+            loop {
+                let left = (i << 1) + 1;
+                if left >= SHORTLIST {
+                    break;
+                }
+                let right = left + 1;
+                let max_child = if right < SHORTLIST && self.heap[right] > self.heap[left] { right } else { left };
+                if key >= self.heap[max_child] {
+                    break;
+                }
+                self.heap[i] = self.heap[max_child];
+                i = max_child;
+            }
+            self.heap[i] = key;
+            self.worst_d = (self.heap[0] >> 32) as u32;
+        }
+    }
+
+    #[cfg(any(feature = "parallel", test))]
+    fn merge(&mut self, other: &Self) {
+        for &key in &other.heap[..other.len] {
+            let d = (key >> 32) as u32;
+            if d <= self.worst_d {
+                self.insert(d, (key & 0xFFFF_FFFF) as usize);
+            }
+        }
+    }
+
+    fn into_sorted_refs(mut self) -> Vec<usize> {
+        let slice = &mut self.heap[..self.len];
+        slice.sort_unstable();
+        slice.iter().map(|&k| (k & 0xFFFF_FFFF) as usize).collect()
+    }
+}
+
+/// Compare each reference block with every tile, reading the pooled table
+/// once per image. Deterministic tie-breaking on `(distance, ref_idx)`.
+struct Scan {
+    queries: Vec<Vec<u8>>,
+    pooled_exact_q: Vec<Vec<f32>>,
+    /// Contiguous pooled query vectors (`queries.len() * plen` bytes).
+    pooled_q: Vec<u8>,
+    plen: usize,
+    next_block: usize,
+    top: Vec<TopK>,
+}
+
+impl Scan {
+    fn new(idx: &Index, queries: Vec<Vec<u8>>) -> Self {
+        let plen = idx.mask.pooled_len();
+        let pooled_exact_q: Vec<Vec<f32>> = queries.iter().map(|q| idx.mask.pool_exact(q)).collect();
+        let mut pooled_q = Vec::with_capacity(queries.len() * plen);
+        for v in &pooled_exact_q {
+            pooled_q.extend(v.iter().map(|&x| (x + 0.5) as u8));
+        }
+        let top = vec![TopK::new(); queries.len()];
+        Self { queries, pooled_exact_q, pooled_q, plen, next_block: 0, top }
+    }
+
+    fn advance(&mut self, idx: &Index, blocks: usize) -> bool {
+        let plen = self.plen;
+        let n_refs = idx.len();
+        let total = n_refs.div_ceil(BLOCK);
+        let start = self.next_block;
+        let end = (start + blocks).min(total);
+        self.next_block = end;
+        if start == end || self.top.is_empty() {
+            return end == total;
+        }
+        let pooled = idx.pooled();
+        #[cfg(not(feature = "parallel"))]
+        {
+            let first = start * BLOCK;
+            let last = (end * BLOCK).min(n_refs);
+            simd_scan::scan_range(&pooled[first * plen..last * plen], first, &self.pooled_q, plen, &mut self.top);
+        }
+        #[cfg(feature = "parallel")]
+        {
+            if end - start == 1 {
+                let first = start * BLOCK;
+                let last = (first + BLOCK).min(n_refs);
+                simd_scan::scan_range(&pooled[first * plen..last * plen], first, &self.pooled_q, plen, &mut self.top);
+            } else {
+                let n_tiles = self.top.len();
+                let pooled_q = &self.pooled_q;
+                let merged = (start..end)
+                    .into_par_iter()
+                    .fold(
+                        || vec![TopK::new(); n_tiles],
+                        |mut acc, b| {
+                            let first = b * BLOCK;
+                            let last = (first + BLOCK).min(n_refs);
+                            simd_scan::scan_range(&pooled[first * plen..last * plen], first, pooled_q, plen, &mut acc);
+                            acc
+                        },
+                    )
+                    .reduce(
+                        || vec![TopK::new(); n_tiles],
+                        |mut a, b| {
+                            for (ta, tb) in a.iter_mut().zip(&b) {
+                                ta.merge(tb);
+                            }
+                            a
+                        },
+                    );
+                for (dst, src) in self.top.iter_mut().zip(&merged) {
+                    dst.merge(src);
+                }
+            }
+        }
+        end == total
+    }
+
+    fn shortlists(self) -> (Vec<Vec<u8>>, Vec<Vec<f32>>, Vec<Vec<usize>>) {
+        let shortlists = self.top.into_iter().map(TopK::into_sorted_refs).collect();
+        (self.queries, self.pooled_exact_q, shortlists)
+    }
+}
+
+mod simd_scan {
+    use super::TopK;
+
+    /// Production pooled vector length (`80` unmasked cells x 3 channels).
+    const PLEN_FAST: usize = 240;
+    /// Sub-block of references kept hot in L2 cache.
+    const SUB_BLOCK: usize = 1024;
+
+    pub fn scan_range(block: &[u8], first_ref: usize, pooled_q: &[u8], plen: usize, top: &mut [TopK]) {
+        if plen == 0 {
+            let n_refs = if block.is_empty() { 0 } else { block.len() };
+            for t in top {
+                for r in 0..n_refs {
+                    t.push(0, first_ref + r);
+                }
+            }
+            return;
+        }
+        assert_eq!(block.len() % plen, 0);
+        assert_eq!(pooled_q.len(), top.len() * plen);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            wasm::scan_range(block, first_ref, pooled_q, plen, top);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { x86::scan_range_avx2(block, first_ref, pooled_q, plen, top) };
+            } else {
+                unsafe { x86::scan_range_sse2(block, first_ref, pooled_q, plen, top) };
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+        {
+            scalar::scan_range(block, first_ref, pooled_q, plen, top);
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    mod wasm {
+        use core::arch::wasm32::*;
+        use super::{PLEN_FAST, SUB_BLOCK, TopK};
+
+        #[inline(always)]
+        fn sad_acc_16(acc: v128, v: v128, q: v128) -> v128 {
+            let diff = v128_or(u8x16_sub_sat(v, q), u8x16_sub_sat(q, v));
+            u16x8_add(acc, u16x8_extadd_pairwise_u8x16(diff))
+        }
+
+        /// Sums four `u16x8` accumulators (each lane <= `i16::MAX`) into `[d0, d1, d2, d3]`.
+        #[inline(always)]
+        fn hsum4_i16x8(a0: v128, a1: v128, a2: v128, a3: v128) -> v128 {
+            let s0 = i32x4_extadd_pairwise_i16x8(a0);
+            let s1 = i32x4_extadd_pairwise_i16x8(a1);
+            let s2 = i32x4_extadd_pairwise_i16x8(a2);
+            let s3 = i32x4_extadd_pairwise_i16x8(a3);
+            let m01 = i32x4_add(i32x4_shuffle::<0, 2, 4, 6>(s0, s1), i32x4_shuffle::<1, 3, 5, 7>(s0, s1));
+            let m23 = i32x4_add(i32x4_shuffle::<0, 2, 4, 6>(s2, s3), i32x4_shuffle::<1, 3, 5, 7>(s2, s3));
+            i32x4_add(i32x4_shuffle::<0, 2, 4, 6>(m01, m23), i32x4_shuffle::<1, 3, 5, 7>(m01, m23))
+        }
+
+        #[inline(always)]
+        fn hsum1_i16x8(a: v128) -> u32 {
+            let s4 = i32x4_extadd_pairwise_i16x8(a);
+            let s2 = i32x4_add(s4, i32x4_shuffle::<2, 3, 0, 1>(s4, s4));
+            let s1 = i32x4_add(s2, i32x4_shuffle::<1, 0, 3, 2>(s2, s2));
+            u32x4_extract_lane::<0>(s1)
+        }
+
+        #[inline(always)]
+        fn sad_first_16(v: v128, q: v128) -> v128 {
+            let diff = v128_or(u8x16_sub_sat(v, q), u8x16_sub_sat(q, v));
+            u16x8_extadd_pairwise_u8x16(diff)
+        }
+
+        #[inline(always)]
+        fn sad8_240(
+            v: &[u8; PLEN_FAST],
+            q0: &[u8; PLEN_FAST], q1: &[u8; PLEN_FAST], q2: &[u8; PLEN_FAST], q3: &[u8; PLEN_FAST],
+            q4: &[u8; PLEN_FAST], q5: &[u8; PLEN_FAST], q6: &[u8; PLEN_FAST], q7: &[u8; PLEN_FAST],
+        ) -> (v128, v128) {
+            let vp = v.as_ptr();
+            let (p0, p1, p2, p3) = (q0.as_ptr(), q1.as_ptr(), q2.as_ptr(), q3.as_ptr());
+            let (p4, p5, p6, p7) = (q4.as_ptr(), q5.as_ptr(), q6.as_ptr(), q7.as_ptr());
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = unsafe {
+                let vv = v128_load(vp as *const v128);
+                (
+                    sad_first_16(vv, v128_load(p0 as *const v128)),
+                    sad_first_16(vv, v128_load(p1 as *const v128)),
+                    sad_first_16(vv, v128_load(p2 as *const v128)),
+                    sad_first_16(vv, v128_load(p3 as *const v128)),
+                    sad_first_16(vv, v128_load(p4 as *const v128)),
+                    sad_first_16(vv, v128_load(p5 as *const v128)),
+                    sad_first_16(vv, v128_load(p6 as *const v128)),
+                    sad_first_16(vv, v128_load(p7 as *const v128)),
+                )
+            };
+            macro_rules! step {
+                ($off:expr) => {
+                    unsafe {
+                        let vv = v128_load(vp.add($off) as *const v128);
+                        a0 = sad_acc_16(a0, vv, v128_load(p0.add($off) as *const v128));
+                        a1 = sad_acc_16(a1, vv, v128_load(p1.add($off) as *const v128));
+                        a2 = sad_acc_16(a2, vv, v128_load(p2.add($off) as *const v128));
+                        a3 = sad_acc_16(a3, vv, v128_load(p3.add($off) as *const v128));
+                        a4 = sad_acc_16(a4, vv, v128_load(p4.add($off) as *const v128));
+                        a5 = sad_acc_16(a5, vv, v128_load(p5.add($off) as *const v128));
+                        a6 = sad_acc_16(a6, vv, v128_load(p6.add($off) as *const v128));
+                        a7 = sad_acc_16(a7, vv, v128_load(p7.add($off) as *const v128));
+                    }
+                };
+            }
+            step!(16); step!(32); step!(48); step!(64);
+            step!(80); step!(96); step!(112); step!(128); step!(144);
+            step!(160); step!(176); step!(192); step!(208); step!(224);
+            (hsum4_i16x8(a0, a1, a2, a3), hsum4_i16x8(a4, a5, a6, a7))
+        }
+
+        #[inline(always)]
+        fn sad4_240(v: &[u8; PLEN_FAST], q0: &[u8; PLEN_FAST], q1: &[u8; PLEN_FAST], q2: &[u8; PLEN_FAST], q3: &[u8; PLEN_FAST]) -> v128 {
+            let (vp, p0, p1, p2, p3) = (v.as_ptr(), q0.as_ptr(), q1.as_ptr(), q2.as_ptr(), q3.as_ptr());
+            let (mut a0, mut a1, mut a2, mut a3) = unsafe {
+                let vv = v128_load(vp as *const v128);
+                (
+                    sad_first_16(vv, v128_load(p0 as *const v128)),
+                    sad_first_16(vv, v128_load(p1 as *const v128)),
+                    sad_first_16(vv, v128_load(p2 as *const v128)),
+                    sad_first_16(vv, v128_load(p3 as *const v128)),
+                )
+            };
+            macro_rules! step {
+                ($off:expr) => {
+                    unsafe {
+                        let vv = v128_load(vp.add($off) as *const v128);
+                        a0 = sad_acc_16(a0, vv, v128_load(p0.add($off) as *const v128));
+                        a1 = sad_acc_16(a1, vv, v128_load(p1.add($off) as *const v128));
+                        a2 = sad_acc_16(a2, vv, v128_load(p2.add($off) as *const v128));
+                        a3 = sad_acc_16(a3, vv, v128_load(p3.add($off) as *const v128));
+                    }
+                };
+            }
+            step!(16); step!(32); step!(48); step!(64);
+            step!(80); step!(96); step!(112); step!(128); step!(144);
+            step!(160); step!(176); step!(192); step!(208); step!(224);
+            hsum4_i16x8(a0, a1, a2, a3)
+        }
+
+        #[inline(always)]
+        fn sad1_240(v: &[u8; PLEN_FAST], q0: &[u8; PLEN_FAST]) -> u32 {
+            let (vp, p0) = (v.as_ptr(), q0.as_ptr());
+            let mut a0 = unsafe { sad_first_16(v128_load(vp as *const v128), v128_load(p0 as *const v128)) };
+            macro_rules! step {
+                ($off:expr) => {
+                    unsafe {
+                        a0 = sad_acc_16(a0, v128_load(vp.add($off) as *const v128), v128_load(p0.add($off) as *const v128));
+                    }
+                };
+            }
+            step!(16); step!(32); step!(48); step!(64);
+            step!(80); step!(96); step!(112); step!(128); step!(144);
+            step!(160); step!(176); step!(192); step!(208); step!(224);
+            hsum1_i16x8(a0)
+        }
+
+        #[inline(always)]
+        unsafe fn sad4_generic(vp: *const u8, q0: *const u8, q1: *const u8, q2: *const u8, q3: *const u8, plen: usize) -> v128 {
+            let simd_end = plen & !15;
+            let mut off = 0usize;
+            let mut total = u32x4_splat(0);
+            while off < simd_end {
+                let chunk_end = (off + 1024).min(simd_end);
+                let mut a0 = u16x8_splat(0);
+                let mut a1 = u16x8_splat(0);
+                let mut a2 = u16x8_splat(0);
+                let mut a3 = u16x8_splat(0);
+                while off < chunk_end {
+                    unsafe {
+                        let vv = v128_load(vp.add(off) as *const v128);
+                        a0 = sad_acc_16(a0, vv, v128_load(q0.add(off) as *const v128));
+                        a1 = sad_acc_16(a1, vv, v128_load(q1.add(off) as *const v128));
+                        a2 = sad_acc_16(a2, vv, v128_load(q2.add(off) as *const v128));
+                        a3 = sad_acc_16(a3, vv, v128_load(q3.add(off) as *const v128));
+                    }
+                    off += 16;
+                }
+                total = u32x4_add(total, hsum4_i16x8(a0, a1, a2, a3));
+            }
+            if off < plen {
+                let (mut r0, mut r1, mut r2, mut r3) = (0u32, 0u32, 0u32, 0u32);
+                while off < plen {
+                    unsafe {
+                        let vb = *vp.add(off);
+                        r0 += u32::from(vb.abs_diff(*q0.add(off)));
+                        r1 += u32::from(vb.abs_diff(*q1.add(off)));
+                        r2 += u32::from(vb.abs_diff(*q2.add(off)));
+                        r3 += u32::from(vb.abs_diff(*q3.add(off)));
+                    }
+                    off += 1;
+                }
+                total = u32x4_add(total, u32x4(r0, r1, r2, r3));
+            }
+            total
+        }
+
+        #[inline(always)]
+        unsafe fn sad1_generic(vp: *const u8, q0: *const u8, plen: usize) -> u32 {
+            let simd_end = plen & !15;
+            let mut off = 0usize;
+            let mut total = 0u32;
+            while off < simd_end {
+                let chunk_end = (off + 1024).min(simd_end);
+                let mut a0 = u16x8_splat(0);
+                while off < chunk_end {
+                    unsafe {
+                        let vv = v128_load(vp.add(off) as *const v128);
+                        a0 = sad_acc_16(a0, vv, v128_load(q0.add(off) as *const v128));
+                    }
+                    off += 16;
+                }
+                total += hsum1_i16x8(a0);
+            }
+            while off < plen {
+                unsafe {
+                    total += u32::from((*vp.add(off)).abs_diff(*q0.add(off)));
+                }
+                off += 1;
+            }
+            total
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn update4(top: &mut [TopK], sums: v128, ref_idx: usize) {
+            let d0 = u32x4_extract_lane::<0>(sums);
+            let d1 = u32x4_extract_lane::<1>(sums);
+            let d2 = u32x4_extract_lane::<2>(sums);
+            let d3 = u32x4_extract_lane::<3>(sums);
+            if d0 <= top[0].worst_d { top[0].insert(d0, ref_idx); }
+            if d1 <= top[1].worst_d { top[1].insert(d1, ref_idx); }
+            if d2 <= top[2].worst_d { top[2].insert(d2, ref_idx); }
+            if d3 <= top[3].worst_d { top[3].insert(d3, ref_idx); }
+        }
+
+        pub fn scan_range(block: &[u8], first_ref: usize, pooled_q: &[u8], plen: usize, top: &mut [TopK]) {
+            let n_refs = block.len() / plen;
+            let n_tiles = top.len();
+            if plen == PLEN_FAST {
+                let refs = block.as_chunks::<PLEN_FAST>().0;
+                let qs = pooled_q.as_chunks::<PLEN_FAST>().0;
+                let mut r0 = 0;
+                while r0 < n_refs {
+                    let r1 = (r0 + SUB_BLOCK).min(n_refs);
+                    let mut t = 0;
+                    while t + 8 <= n_tiles {
+                        let (q0, q1, q2, q3) = (&qs[t], &qs[t + 1], &qs[t + 2], &qs[t + 3]);
+                        let (q4, q5, q6, q7) = (&qs[t + 4], &qs[t + 5], &qs[t + 6], &qs[t + 7]);
+                        let mut w0 = u32x4(top[t].worst_d, top[t + 1].worst_d, top[t + 2].worst_d, top[t + 3].worst_d);
+                        let mut w1 = u32x4(top[t + 4].worst_d, top[t + 5].worst_d, top[t + 6].worst_d, top[t + 7].worst_d);
+                        for (j, v) in refs[r0..r1].iter().enumerate() {
+                            let (s0, s1) = sad8_240(v, q0, q1, q2, q3, q4, q5, q6, q7);
+                            if v128_any_true(v128_or(u32x4_le(s0, w0), u32x4_le(s1, w1))) {
+                                let ref_idx = first_ref + r0 + j;
+                                update4(&mut top[t..t + 4], s0, ref_idx);
+                                update4(&mut top[t + 4..t + 8], s1, ref_idx);
+                                w0 = u32x4(top[t].worst_d, top[t + 1].worst_d, top[t + 2].worst_d, top[t + 3].worst_d);
+                                w1 = u32x4(top[t + 4].worst_d, top[t + 5].worst_d, top[t + 6].worst_d, top[t + 7].worst_d);
+                            }
+                        }
+                        t += 8;
+                    }
+                    while t + 4 <= n_tiles {
+                        let (q0, q1, q2, q3) = (&qs[t], &qs[t + 1], &qs[t + 2], &qs[t + 3]);
+                        let mut worsts = u32x4(top[t].worst_d, top[t + 1].worst_d, top[t + 2].worst_d, top[t + 3].worst_d);
+                        for (j, v) in refs[r0..r1].iter().enumerate() {
+                            let sums = sad4_240(v, q0, q1, q2, q3);
+                            if v128_any_true(u32x4_le(sums, worsts)) {
+                                update4(&mut top[t..t + 4], sums, first_ref + r0 + j);
+                                worsts = u32x4(top[t].worst_d, top[t + 1].worst_d, top[t + 2].worst_d, top[t + 3].worst_d);
+                            }
+                        }
+                        t += 4;
+                    }
+                    while t < n_tiles {
+                        let q0 = &qs[t];
+                        let mut w = top[t].worst_d;
+                        for (j, v) in refs[r0..r1].iter().enumerate() {
+                            let d = sad1_240(v, q0);
+                            if d <= w {
+                                top[t].insert(d, first_ref + r0 + j);
+                                w = top[t].worst_d;
+                            }
+                        }
+                        t += 1;
+                    }
+                    r0 = r1;
+                }
+            } else {
+                let bp = block.as_ptr();
+                let qp = pooled_q.as_ptr();
+                let mut r0 = 0;
+                while r0 < n_refs {
+                    let r1 = (r0 + SUB_BLOCK).min(n_refs);
+                    let mut t = 0;
+                    while t + 4 <= n_tiles {
+                        unsafe {
+                            let q0 = qp.add(t * plen);
+                            let q1 = qp.add((t + 1) * plen);
+                            let q2 = qp.add((t + 2) * plen);
+                            let q3 = qp.add((t + 3) * plen);
+                            let mut worsts = u32x4(top[t].worst_d, top[t + 1].worst_d, top[t + 2].worst_d, top[t + 3].worst_d);
+                            let mut r = r0;
+                            while r < r1 {
+                                let sums = sad4_generic(bp.add(r * plen), q0, q1, q2, q3, plen);
+                                if v128_any_true(u32x4_le(sums, worsts)) {
+                                    update4(&mut top[t..t + 4], sums, first_ref + r);
+                                    worsts = u32x4(top[t].worst_d, top[t + 1].worst_d, top[t + 2].worst_d, top[t + 3].worst_d);
+                                }
+                                r += 1;
+                            }
+                        }
+                        t += 4;
+                    }
+                    while t < n_tiles {
+                        unsafe {
+                            let q0 = qp.add(t * plen);
+                            let mut w = top[t].worst_d;
+                            let mut r = r0;
+                            while r < r1 {
+                                let d = sad1_generic(bp.add(r * plen), q0, plen);
+                                if d <= w {
+                                    top[t].insert(d, first_ref + r);
+                                    w = top[t].worst_d;
+                                }
+                                r += 1;
+                            }
+                        }
+                        t += 1;
+                    }
+                    r0 = r1;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod x86 {
+        use core::arch::x86_64::*;
+        use super::{PLEN_FAST, SUB_BLOCK, TopK};
+
+        #[inline(always)]
+        unsafe fn hsum4_epu64_sse2(s0: __m128i, s1: __m128i, s2: __m128i, s3: __m128i) -> __m128i {
+            unsafe {
+                let t01 = _mm_castps_si128(_mm_shuffle_ps::<0x88>(_mm_castsi128_ps(s0), _mm_castsi128_ps(s1)));
+                let t23 = _mm_castps_si128(_mm_shuffle_ps::<0x88>(_mm_castsi128_ps(s2), _mm_castsi128_ps(s3)));
+                let even = _mm_castps_si128(_mm_shuffle_ps::<0x88>(_mm_castsi128_ps(t01), _mm_castsi128_ps(t23)));
+                let odd = _mm_castps_si128(_mm_shuffle_ps::<0xDD>(_mm_castsi128_ps(t01), _mm_castsi128_ps(t23)));
+                _mm_add_epi32(even, odd)
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn hsum1_epu64_sse2(s: __m128i) -> u32 {
+            unsafe { _mm_cvtsi128_si32(_mm_add_epi64(s, _mm_srli_si128::<8>(s))) as u32 }
+        }
+
+        #[inline(always)]
+        unsafe fn pack_worsts_i32(top: &[TopK]) -> __m128i {
+            unsafe {
+                _mm_setr_epi32(
+                    top[0].worst_d.min(i32::MAX as u32) as i32,
+                    top[1].worst_d.min(i32::MAX as u32) as i32,
+                    top[2].worst_d.min(i32::MAX as u32) as i32,
+                    top[3].worst_d.min(i32::MAX as u32) as i32,
+                )
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn update4_arr(top: &mut [TopK], d: [u32; 4], ref_idx: usize) {
+            if d[0] <= top[0].worst_d { top[0].insert(d[0], ref_idx); }
+            if d[1] <= top[1].worst_d { top[1].insert(d[1], ref_idx); }
+            if d[2] <= top[2].worst_d { top[2].insert(d[2], ref_idx); }
+            if d[3] <= top[3].worst_d { top[3].insert(d[3], ref_idx); }
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn sad4_avx2_240(vp: *const u8, q0: *const u8, q1: *const u8, q2: *const u8, q3: *const u8) -> __m128i {
+            unsafe {
+                let vv0 = _mm256_loadu_si256(vp as *const __m256i);
+                let mut a0 = _mm256_sad_epu8(vv0, _mm256_loadu_si256(q0 as *const __m256i));
+                let mut a1 = _mm256_sad_epu8(vv0, _mm256_loadu_si256(q1 as *const __m256i));
+                let mut a2 = _mm256_sad_epu8(vv0, _mm256_loadu_si256(q2 as *const __m256i));
+                let mut a3 = _mm256_sad_epu8(vv0, _mm256_loadu_si256(q3 as *const __m256i));
+                macro_rules! step {
+                    ($off:expr) => {
+                        let vv = _mm256_loadu_si256(vp.add($off) as *const __m256i);
+                        a0 = _mm256_add_epi64(a0, _mm256_sad_epu8(vv, _mm256_loadu_si256(q0.add($off) as *const __m256i)));
+                        a1 = _mm256_add_epi64(a1, _mm256_sad_epu8(vv, _mm256_loadu_si256(q1.add($off) as *const __m256i)));
+                        a2 = _mm256_add_epi64(a2, _mm256_sad_epu8(vv, _mm256_loadu_si256(q2.add($off) as *const __m256i)));
+                        a3 = _mm256_add_epi64(a3, _mm256_sad_epu8(vv, _mm256_loadu_si256(q3.add($off) as *const __m256i)));
+                    };
+                }
+                step!(32); step!(64); step!(96); step!(128); step!(160); step!(192);
+                let vv = _mm_loadu_si128(vp.add(224) as *const __m128i);
+                let s0 = _mm_add_epi64(
+                    _mm_add_epi64(_mm256_castsi256_si128(a0), _mm256_extracti128_si256::<1>(a0)),
+                    _mm_sad_epu8(vv, _mm_loadu_si128(q0.add(224) as *const __m128i)),
+                );
+                let s1 = _mm_add_epi64(
+                    _mm_add_epi64(_mm256_castsi256_si128(a1), _mm256_extracti128_si256::<1>(a1)),
+                    _mm_sad_epu8(vv, _mm_loadu_si128(q1.add(224) as *const __m128i)),
+                );
+                let s2 = _mm_add_epi64(
+                    _mm_add_epi64(_mm256_castsi256_si128(a2), _mm256_extracti128_si256::<1>(a2)),
+                    _mm_sad_epu8(vv, _mm_loadu_si128(q2.add(224) as *const __m128i)),
+                );
+                let s3 = _mm_add_epi64(
+                    _mm_add_epi64(_mm256_castsi256_si128(a3), _mm256_extracti128_si256::<1>(a3)),
+                    _mm_sad_epu8(vv, _mm_loadu_si128(q3.add(224) as *const __m128i)),
+                );
+                hsum4_epu64_sse2(s0, s1, s2, s3)
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn sad1_avx2_240(vp: *const u8, q0: *const u8) -> u32 {
+            unsafe {
+                let mut a0 = _mm256_setzero_si256();
+                let mut off = 0usize;
+                while off < 224 {
+                    let vv = _mm256_loadu_si256(vp.add(off) as *const __m256i);
+                    a0 = _mm256_add_epi64(a0, _mm256_sad_epu8(vv, _mm256_loadu_si256(q0.add(off) as *const __m256i)));
+                    off += 32;
+                }
+                let vv = _mm_loadu_si128(vp.add(224) as *const __m128i);
+                let s0 = _mm_add_epi64(
+                    _mm_add_epi64(_mm256_castsi256_si128(a0), _mm256_extracti128_si256::<1>(a0)),
+                    _mm_sad_epu8(vv, _mm_loadu_si128(q0.add(224) as *const __m128i)),
+                );
+                hsum1_epu64_sse2(s0)
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn sad4_avx2_generic(
+            vp: *const u8, q0: *const u8, q1: *const u8, q2: *const u8, q3: *const u8, plen: usize,
+        ) -> [u32; 4] {
+            unsafe {
+                let mut a0 = _mm256_setzero_si256();
+                let mut a1 = _mm256_setzero_si256();
+                let mut a2 = _mm256_setzero_si256();
+                let mut a3 = _mm256_setzero_si256();
+                let mut off = 0usize;
+                while off + 32 <= plen {
+                    let vv = _mm256_loadu_si256(vp.add(off) as *const __m256i);
+                    a0 = _mm256_add_epi64(a0, _mm256_sad_epu8(vv, _mm256_loadu_si256(q0.add(off) as *const __m256i)));
+                    a1 = _mm256_add_epi64(a1, _mm256_sad_epu8(vv, _mm256_loadu_si256(q1.add(off) as *const __m256i)));
+                    a2 = _mm256_add_epi64(a2, _mm256_sad_epu8(vv, _mm256_loadu_si256(q2.add(off) as *const __m256i)));
+                    a3 = _mm256_add_epi64(a3, _mm256_sad_epu8(vv, _mm256_loadu_si256(q3.add(off) as *const __m256i)));
+                    off += 32;
+                }
+                let mut s0 = _mm_add_epi64(_mm256_castsi256_si128(a0), _mm256_extracti128_si256::<1>(a0));
+                let mut s1 = _mm_add_epi64(_mm256_castsi256_si128(a1), _mm256_extracti128_si256::<1>(a1));
+                let mut s2 = _mm_add_epi64(_mm256_castsi256_si128(a2), _mm256_extracti128_si256::<1>(a2));
+                let mut s3 = _mm_add_epi64(_mm256_castsi256_si128(a3), _mm256_extracti128_si256::<1>(a3));
+                if off + 16 <= plen {
+                    let vv = _mm_loadu_si128(vp.add(off) as *const __m128i);
+                    s0 = _mm_add_epi64(s0, _mm_sad_epu8(vv, _mm_loadu_si128(q0.add(off) as *const __m128i)));
+                    s1 = _mm_add_epi64(s1, _mm_sad_epu8(vv, _mm_loadu_si128(q1.add(off) as *const __m128i)));
+                    s2 = _mm_add_epi64(s2, _mm_sad_epu8(vv, _mm_loadu_si128(q2.add(off) as *const __m128i)));
+                    s3 = _mm_add_epi64(s3, _mm_sad_epu8(vv, _mm_loadu_si128(q3.add(off) as *const __m128i)));
+                    off += 16;
+                }
+                let mut d = [
+                    hsum1_epu64_sse2(s0),
+                    hsum1_epu64_sse2(s1),
+                    hsum1_epu64_sse2(s2),
+                    hsum1_epu64_sse2(s3),
+                ];
+                while off < plen {
+                    let vb = *vp.add(off);
+                    d[0] += u32::from(vb.abs_diff(*q0.add(off)));
+                    d[1] += u32::from(vb.abs_diff(*q1.add(off)));
+                    d[2] += u32::from(vb.abs_diff(*q2.add(off)));
+                    d[3] += u32::from(vb.abs_diff(*q3.add(off)));
+                    off += 1;
+                }
+                d
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn sad1_avx2_generic(vp: *const u8, q0: *const u8, plen: usize) -> u32 {
+            unsafe {
+                let mut a0 = _mm256_setzero_si256();
+                let mut off = 0usize;
+                while off + 32 <= plen {
+                    let vv = _mm256_loadu_si256(vp.add(off) as *const __m256i);
+                    a0 = _mm256_add_epi64(a0, _mm256_sad_epu8(vv, _mm256_loadu_si256(q0.add(off) as *const __m256i)));
+                    off += 32;
+                }
+                let mut s0 = _mm_add_epi64(_mm256_castsi256_si128(a0), _mm256_extracti128_si256::<1>(a0));
+                if off + 16 <= plen {
+                    let vv = _mm_loadu_si128(vp.add(off) as *const __m128i);
+                    s0 = _mm_add_epi64(s0, _mm_sad_epu8(vv, _mm_loadu_si128(q0.add(off) as *const __m128i)));
+                    off += 16;
+                }
+                let mut d = hsum1_epu64_sse2(s0);
+                while off < plen {
+                    d += u32::from((*vp.add(off)).abs_diff(*q0.add(off)));
+                    off += 1;
+                }
+                d
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn scan_range_avx2(block: &[u8], first_ref: usize, pooled_q: &[u8], plen: usize, top: &mut [TopK]) {
+            let n_refs = block.len() / plen;
+            let n_tiles = top.len();
+            let bp = block.as_ptr();
+            let qp = pooled_q.as_ptr();
+            if plen == PLEN_FAST {
+                let mut r0 = 0;
+                while r0 < n_refs {
+                    let r1 = (r0 + SUB_BLOCK).min(n_refs);
+                    let mut t = 0;
+                    while t + 4 <= n_tiles {
+                        unsafe {
+                            let q0 = qp.add(t * PLEN_FAST);
+                            let q1 = qp.add((t + 1) * PLEN_FAST);
+                            let q2 = qp.add((t + 2) * PLEN_FAST);
+                            let q3 = qp.add((t + 3) * PLEN_FAST);
+                            let mut worsts = pack_worsts_i32(&top[t..t + 4]);
+                            let mut r = r0;
+                            while r < r1 {
+                                let sums = sad4_avx2_240(bp.add(r * PLEN_FAST), q0, q1, q2, q3);
+                                if _mm_movemask_epi8(_mm_cmpgt_epi32(sums, worsts)) != 0xFFFF {
+                                    let mut arr = [0u32; 4];
+                                    _mm_storeu_si128(arr.as_mut_ptr() as *mut __m128i, sums);
+                                    update4_arr(&mut top[t..t + 4], arr, first_ref + r);
+                                    worsts = pack_worsts_i32(&top[t..t + 4]);
+                                }
+                                r += 1;
+                            }
+                        }
+                        t += 4;
+                    }
+                    while t < n_tiles {
+                        unsafe {
+                            let q0 = qp.add(t * PLEN_FAST);
+                            let mut w = top[t].worst_d;
+                            let mut r = r0;
+                            while r < r1 {
+                                let d = sad1_avx2_240(bp.add(r * PLEN_FAST), q0);
+                                if d <= w {
+                                    top[t].insert(d, first_ref + r);
+                                    w = top[t].worst_d;
+                                }
+                                r += 1;
+                            }
+                        }
+                        t += 1;
+                    }
+                    r0 = r1;
+                }
+            } else {
+                let mut r0 = 0;
+                while r0 < n_refs {
+                    let r1 = (r0 + SUB_BLOCK).min(n_refs);
+                    let mut t = 0;
+                    while t + 4 <= n_tiles {
+                        unsafe {
+                            let q0 = qp.add(t * plen);
+                            let q1 = qp.add((t + 1) * plen);
+                            let q2 = qp.add((t + 2) * plen);
+                            let q3 = qp.add((t + 3) * plen);
+                            let mut r = r0;
+                            while r < r1 {
+                                let d = sad4_avx2_generic(bp.add(r * plen), q0, q1, q2, q3, plen);
+                                if d[0] <= top[t].worst_d
+                                    || d[1] <= top[t + 1].worst_d
+                                    || d[2] <= top[t + 2].worst_d
+                                    || d[3] <= top[t + 3].worst_d
+                                {
+                                    update4_arr(&mut top[t..t + 4], d, first_ref + r);
+                                }
+                                r += 1;
+                            }
+                        }
+                        t += 4;
+                    }
+                    while t < n_tiles {
+                        unsafe {
+                            let q0 = qp.add(t * plen);
+                            let mut w = top[t].worst_d;
+                            let mut r = r0;
+                            while r < r1 {
+                                let d = sad1_avx2_generic(bp.add(r * plen), q0, plen);
+                                if d <= w {
+                                    top[t].insert(d, first_ref + r);
+                                    w = top[t].worst_d;
+                                }
+                                r += 1;
+                            }
+                        }
+                        t += 1;
+                    }
+                    r0 = r1;
+                }
+            }
+        }
+
+        pub unsafe fn scan_range_sse2(block: &[u8], first_ref: usize, pooled_q: &[u8], plen: usize, top: &mut [TopK]) {
+            let n_refs = block.len() / plen;
+            let n_tiles = top.len();
+            let bp = block.as_ptr();
+            let qp = pooled_q.as_ptr();
+            let mut r0 = 0;
+            while r0 < n_refs {
+                let r1 = (r0 + SUB_BLOCK).min(n_refs);
+                let mut t = 0;
+                while t + 4 <= n_tiles {
+                    unsafe {
+                        let q0 = qp.add(t * plen);
+                        let q1 = qp.add((t + 1) * plen);
+                        let q2 = qp.add((t + 2) * plen);
+                        let q3 = qp.add((t + 3) * plen);
+                        let mut r = r0;
+                        while r < r1 {
+                            let vp = bp.add(r * plen);
+                            let mut a0 = _mm_setzero_si128();
+                            let mut a1 = _mm_setzero_si128();
+                            let mut a2 = _mm_setzero_si128();
+                            let mut a3 = _mm_setzero_si128();
+                            let mut off = 0usize;
+                            while off + 16 <= plen {
+                                let vv = _mm_loadu_si128(vp.add(off) as *const __m128i);
+                                a0 = _mm_add_epi64(a0, _mm_sad_epu8(vv, _mm_loadu_si128(q0.add(off) as *const __m128i)));
+                                a1 = _mm_add_epi64(a1, _mm_sad_epu8(vv, _mm_loadu_si128(q1.add(off) as *const __m128i)));
+                                a2 = _mm_add_epi64(a2, _mm_sad_epu8(vv, _mm_loadu_si128(q2.add(off) as *const __m128i)));
+                                a3 = _mm_add_epi64(a3, _mm_sad_epu8(vv, _mm_loadu_si128(q3.add(off) as *const __m128i)));
+                                off += 16;
+                            }
+                            let mut d = [
+                                hsum1_epu64_sse2(a0),
+                                hsum1_epu64_sse2(a1),
+                                hsum1_epu64_sse2(a2),
+                                hsum1_epu64_sse2(a3),
+                            ];
+                            while off < plen {
+                                let vb = *vp.add(off);
+                                d[0] += u32::from(vb.abs_diff(*q0.add(off)));
+                                d[1] += u32::from(vb.abs_diff(*q1.add(off)));
+                                d[2] += u32::from(vb.abs_diff(*q2.add(off)));
+                                d[3] += u32::from(vb.abs_diff(*q3.add(off)));
+                                off += 1;
+                            }
+                            if d[0] <= top[t].worst_d
+                                || d[1] <= top[t + 1].worst_d
+                                || d[2] <= top[t + 2].worst_d
+                                || d[3] <= top[t + 3].worst_d
+                            {
+                                update4_arr(&mut top[t..t + 4], d, first_ref + r);
+                            }
+                            r += 1;
+                        }
+                    }
+                    t += 4;
+                }
+                while t < n_tiles {
+                    unsafe {
+                        let q0 = qp.add(t * plen);
+                        let mut w = top[t].worst_d;
+                        let mut r = r0;
+                        while r < r1 {
+                            let vp = bp.add(r * plen);
+                            let mut a0 = _mm_setzero_si128();
+                            let mut off = 0usize;
+                            while off + 16 <= plen {
+                                let vv = _mm_loadu_si128(vp.add(off) as *const __m128i);
+                                a0 = _mm_add_epi64(a0, _mm_sad_epu8(vv, _mm_loadu_si128(q0.add(off) as *const __m128i)));
+                                off += 16;
+                            }
+                            let mut d = hsum1_epu64_sse2(a0);
+                            while off < plen {
+                                d += u32::from((*vp.add(off)).abs_diff(*q0.add(off)));
+                                off += 1;
+                            }
+                            if d <= w {
+                                top[t].insert(d, first_ref + r);
+                                w = top[t].worst_d;
+                            }
+                            r += 1;
+                        }
+                    }
+                    t += 1;
+                }
+                r0 = r1;
+            }
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+    mod scalar {
+        use super::{SUB_BLOCK, TopK};
+
+        pub fn scan_range(block: &[u8], first_ref: usize, pooled_q: &[u8], plen: usize, top: &mut [TopK]) {
+            let n_refs = block.len() / plen;
+            let n_tiles = top.len();
+            let mut r0 = 0;
+            while r0 < n_refs {
+                let r1 = (r0 + SUB_BLOCK).min(n_refs);
+                for t in 0..n_tiles {
+                    let q = &pooled_q[t * plen..(t + 1) * plen];
+                    for r in r0..r1 {
+                        let v = &block[r * plen..(r + 1) * plen];
+                        let d: u32 = v.iter().zip(q).map(|(&x, &y)| u32::from(x.abs_diff(y))).sum();
+                        top[t].push(d, first_ref + r);
+                    }
+                }
+                r0 = r1;
+            }
+        }
+    }
+}
+
+struct Candidates {
+    queries: Vec<Vec<u8>>,
+    pooled_exact_q: Vec<Vec<f32>>,
+    shortlists: Vec<Vec<usize>>,
+    degraded_badges: Option<Arc<PackedBadges>>,
+    degrader: Option<Degrader>,
+    shared_degraded: HashMap<usize, OnceLock<Box<[u8; DESC_LEN]>>>,
+    lb_slack: f32,
 }
 
 impl Recognizer {
     pub fn new(index: Index) -> Self {
         Self {
             index,
-            large_badges: BadgeSet::new(39, 45),
-            small_badges: BadgeSet::new(33, 38),
+            descriptors: HashMap::new(),
+            degraded_badges: None,
             thresholds: Thresholds::default(),
         }
     }
@@ -384,31 +1488,11 @@ impl Recognizer {
         &self.index
     }
 
-    pub fn recognize(&self, bytes: &[u8]) -> Result<Recognition, InputError> {
+    pub fn recognize(&mut self, bytes: &[u8]) -> Result<Recognition, InputError> {
         Ok(self.recognize_image(&decode(bytes)?))
     }
 
-    /// Like `recognize`, but tiles with two plausible readings list both
-    /// instead of failing the whole deck.
-    pub fn read(&self, bytes: &[u8]) -> DeckRead {
-        self.try_read(bytes).map_or_else(|reason| DeckRead::Refused { reason }, |tiles| DeckRead::Deck { tiles })
-    }
-
-    fn try_read(&self, bytes: &[u8]) -> Result<Vec<Tile>, Refusal> {
-        let img = decode(bytes).map_err(|_| Refusal::BadImage)?;
-        let (canvas, fit) = deck_layout(&img, &self.thresholds)?;
-        self.tiles(&canvas, &fit)
-            .iter()
-            .enumerate()
-            .map(|(i, tile)| {
-                let (x, y) = fit.profile.tile_origin(i);
-                let rect = Rect { x, y, w: fit.profile.tile_w, h: fit.profile.tile_h };
-                Ok(Tile { rect, options: tile.options()? })
-            })
-            .collect()
-    }
-
-    pub fn recognize_image(&self, img: &Img) -> Recognition {
+    pub fn recognize_image(&mut self, img: &RgbImg) -> Recognition {
         let refuse = |reason: &str| Recognition {
             outcome: "unreadable",
             reason: Some(reason.to_string()),
@@ -458,136 +1542,192 @@ impl Recognizer {
         out
     }
 
-    fn tiles(&self, canvas: &Canvas, fit: &LayoutFit) -> Vec<TileResult> {
-        let profile = fit.profile;
-        let full = if profile.badge().w == self.large_badges.w { &self.large_badges } else { &self.small_badges };
-        let degraded;
-        let badges = if canvas.sx < 0.95 {
-            degraded = full.degraded(canvas.sx, canvas.sy);
-            &degraded
-        } else {
-            full
-        };
-        let queries: Vec<Vec<u8>> = (0..fit.tiles)
-            .into_par_iter()
-            .map(|i| {
-                let (x, y) = profile.tile_origin(i);
-                let rect = (profile.tile_w as f64, profile.tile_h as f64);
-                index::describe(&canvas.sample(x as f64, y as f64, rect.0, rect.1, CANON_W, CANON_H))
-            })
-            .collect();
-        let shortlists = self.shortlist(&queries);
-        (0..fit.tiles)
-            .into_par_iter()
-            .map(|i| self.tile(canvas, profile, badges, i, &queries[i], &shortlists[i]))
-            .collect()
+    fn tiles(&mut self, canvas: &Canvas, fit: &LayoutFit) -> Vec<TileResult> {
+        #[cfg(feature = "parallel")]
+        let queries: Vec<Vec<u8>> = (0..fit.tiles).into_par_iter().map(|i| query(canvas, fit.profile, i)).collect();
+        #[cfg(not(feature = "parallel"))]
+        let queries: Vec<Vec<u8>> = (0..fit.tiles).map(|i| query(canvas, fit.profile, i)).collect();
+        let mut scan = Scan::new(&self.index, queries);
+        scan.advance(&self.index, self.index.len().div_ceil(BLOCK));
+        let candidates = self.prepare(canvas, fit.profile, scan);
+        #[cfg(feature = "parallel")]
+        {
+            (0..fit.tiles).into_par_iter().map(|i| self.tile(canvas, fit.profile, &candidates, i)).collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            (0..fit.tiles).map(|i| self.tile(canvas, fit.profile, &candidates, i)).collect()
+        }
     }
 
-    /// For each tile query, the `SHORTLIST` references with the closest pooled
-    /// vectors (sum of absolute differences, which compiles to SIMD byte ops).
-    /// References are scanned in blocks, each block compared with every tile,
-    /// so the pooled table is read once per image rather than once per tile.
-    fn shortlist(&self, queries: &[Vec<u8>]) -> Vec<Vec<usize>> {
-        const BLOCK: usize = 1024;
-        let idx = &self.index;
-        let pooled_q: Vec<Vec<u8>> = queries.iter().map(|q| idx.mask.pool(q)).collect();
-        let plen = idx.mask.pooled_len();
-        let top = |mut v: Vec<(u32, usize)>| -> Vec<(u32, usize)> {
-            let k = SHORTLIST.min(v.len());
-            if k > 0 {
-                v.select_nth_unstable(k - 1);
-            }
-            v.truncate(k);
-            v
+    fn badges(profile: &Profile) -> &'static BadgeSet {
+        if profile.badge().w == 39 { &LARGE_BADGES } else { &SMALL_BADGES }
+    }
+
+    fn prepare(&mut self, canvas: &Canvas, profile: &Profile, scan: Scan) -> Candidates {
+        let base_badges = Self::badges(profile);
+        let degraded_badges = if canvas.sx < 0.95 {
+            let lw = ((base_badges.w as f64 * canvas.sx).round() as usize).max(1);
+            let lh = ((base_badges.h as f64 * canvas.sy).round() as usize).max(1);
+            let r = (1.0 / canvas.sx.min(canvas.sy)).ceil() as isize;
+            let key = (base_badges.w, lw, lh, r);
+            let cached = match &self.degraded_badges {
+                Some((k, b)) if *k == key => Arc::clone(b),
+                _ => {
+                    let b = Arc::new(base_badges.degraded(lw, lh, r));
+                    self.degraded_badges = Some((key, Arc::clone(&b)));
+                    b
+                }
+            };
+            Some(cached)
+        } else {
+            None
         };
-        let per_block: Vec<Vec<Vec<(u32, usize)>>> = idx
-            .pooled
-            .par_chunks(BLOCK * plen)
-            .enumerate()
-            .map(|(b, block)| {
-                let mut found: Vec<Vec<(u32, usize)>> = vec![Vec::with_capacity(BLOCK); pooled_q.len()];
-                for (j, v) in block.chunks_exact(plen).enumerate() {
-                    for (t, q) in pooled_q.iter().enumerate() {
-                        let d = v.iter().zip(q).map(|(x, y)| u32::from(x.abs_diff(*y))).sum();
-                        found[t].push((d, b * BLOCK + j));
+
+        // When the input tile is not comfortably sharper than the canonical
+        // size, references are blurred the same way (down to the input's
+        // resolution and back) so scores stay comparable.
+        let src_w = (profile.tile_w as f64 * canvas.sx).round() as usize;
+        let src_h = (profile.tile_h as f64 * canvas.sy).round() as usize;
+        let degrade = src_w * 4 < CANON_W * 5;
+        let degrader = degrade.then(|| Degrader::new(src_w, src_h));
+        // Upper bound on `pooled_l2(query, ref_pooled) - distance(query, target_ref)`
+        // from reference pooled-vector rounding, 4:2:0 JPEG thumbnail compression
+        // (<= 1.05 across the catalog), and optional `degrade` resampling blur.
+        let lb_slack = if degrade {
+            let scale = (CANON_W as f32 / src_w.max(1) as f32).max(CANON_H as f32 / src_h.max(1) as f32);
+            3.0 + 3.8 * (scale - 1.0).max(0.0)
+        } else {
+            1.35
+        };
+
+        let (queries, pooled_exact_q, shortlists) = scan.shortlists();
+
+        // Tiles share candidates. Keep only this deck's references, reusing
+        // unblurred descriptors even when the next photo has a different size.
+        let mut current = HashMap::with_capacity(shortlists.len() * SHORTLIST);
+        let mut shared_degraded = HashMap::new();
+        for &r in shortlists.iter().flatten() {
+            match current.entry(r) {
+                Entry::Vacant(e) => {
+                    e.insert(self.descriptors.remove(&r).unwrap_or_default());
+                }
+                Entry::Occupied(_) => {
+                    if degrade {
+                        shared_degraded.entry(r).or_insert_with(OnceLock::new);
                     }
                 }
-                found.into_iter().map(top).collect()
-            })
-            .collect();
-        (0..pooled_q.len())
-            .map(|t| {
-                let candidates = per_block.iter().flat_map(|b| b[t].iter().copied()).collect();
-                top(candidates).into_iter().map(|(_, r)| r).collect()
-            })
-            .collect()
+            }
+        }
+        self.descriptors = current;
+        Candidates { queries, pooled_exact_q, shortlists, degraded_badges, degrader, shared_degraded, lb_slack }
     }
 
-    fn tile(
-        &self,
-        canvas: &Canvas,
-        profile: &Profile,
-        badges: &BadgeSet,
-        i: usize,
-        query: &[u8],
-        short: &[usize],
-    ) -> TileResult {
+    fn tile(&self, canvas: &Canvas, profile: &Profile, candidates: &Candidates, i: usize) -> TileResult {
+        let query = &candidates.queries[i];
+        let short = &candidates.shortlists[i];
+        let badges = candidates.degraded_badges.as_deref().unwrap_or_else(|| &Self::badges(profile).packed);
         let (x, y) = profile.tile_origin(i);
-        let (tw, th) = (profile.tile_w as f64, profile.tile_h as f64);
         let idx = &self.index;
+        let degrade = candidates.degrader.is_some();
+        let t = &self.thresholds;
+        let max_rms = if degrade { t.card_max_rms_low_res } else { t.card_max_rms };
+        let min_ratio = t.card_min_ratio;
+        let lb_slack = candidates.lb_slack;
 
-        // Verify on full descriptors. When the input tile is not comfortably
-        // sharper than the canonical size, references are blurred the same way
-        // (down to the input's resolution and back) so scores stay comparable,
-        // and the low-resolution acceptance limit applies.
-        let src_w = (tw * canvas.sx).round() as usize;
-        let src_h = (th * canvas.sy).round() as usize;
-        let degrade = src_w * 4 < CANON_W * 5;
-        let mut verified: Vec<(f32, usize)> = short
-            .iter()
-            .map(|&r| {
-                let rms = if degrade {
-                    idx.mask.distance(query, &index::degrade(&idx.desc(r), src_w, src_h))
+        // Order shortlisted candidates by pooled L2 lower bound so exact
+        // verification sees the closest matches first and stops once no
+        // remaining candidate can improve `best` or alter the verdict.
+        let query_means = &candidates.pooled_exact_q[i];
+        let pooled = idx.pooled();
+        let plen = idx.mask.pooled_len();
+        let mut ranked_short = [(0.0f32, 0usize); SHORTLIST];
+        let ranked_short = &mut ranked_short[..short.len()];
+        for (slot, &r) in ranked_short.iter_mut().zip(short) {
+            *slot = (idx.mask.pooled_l2(query_means, &pooled[r * plen..(r + 1) * plen]), r);
+        }
+        ranked_short.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut scratch = [0u8; DESC_LEN];
+        let mut best: Option<(f32, usize)> = None;
+        let mut competitor: Option<(f32, usize)> = None;
+        for &(lb, r) in ranked_short.iter() {
+            if let Some((best_rms, best_r)) = best {
+                let stop_at = if best_rms > max_rms {
+                    best_rms
                 } else {
-                    idx.mask.distance(query, &idx.desc(r))
+                    let ratio_limit = best_rms.max(best_rms * min_ratio);
+                    match competitor {
+                        Some((comp_rms, _)) if comp_rms < ratio_limit => comp_rms,
+                        _ => ratio_limit,
+                    }
                 };
-                (rms, r)
-            })
-            .collect();
-        verified.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let (best_rms, best) = verified[0];
-        let best_ref = &idx.refs[best];
-        let competitor = verified
-            .iter()
-            .find(|(_, r)| idx.refs[*r].name != best_ref.name || idx.refs[*r].category != best_ref.category)
-            .map(|&(rms, r)| {
-                let c = &idx.refs[r];
-                Candidate {
-                    set: c.set.clone(),
-                    number: c.number.clone(),
-                    name: c.name.clone(),
-                    category: c.category.clone(),
-                    lang: c.lang.clone(),
-                    rms,
+                let eff_lb = lb - lb_slack;
+                if eff_lb > stop_at {
+                    break;
                 }
-            });
+                if idx.same_card(r, best_r) && eff_lb > best_rms {
+                    continue;
+                }
+            }
+            let desc = self.descriptors[&r].get_or_init(|| idx.desc(r));
+            let rms = if let Some(degrader) = &candidates.degrader {
+                if let Some(slot) = candidates.shared_degraded.get(&r) {
+                    let deg = slot.get_or_init(|| {
+                        let mut buf = Box::new([0u8; DESC_LEN]);
+                        degrader.degrade_into(desc, &mut buf);
+                        buf
+                    });
+                    idx.mask.distance(query, &deg[..])
+                } else {
+                    degrader.degrade_into(desc, &mut scratch);
+                    idx.mask.distance(query, &scratch)
+                }
+            } else {
+                idx.mask.distance(query, desc)
+            };
+            match best {
+                None => best = Some((rms, r)),
+                Some((best_rms, best_r)) => {
+                    let same_card = idx.same_card(r, best_r);
+                    if rms < best_rms {
+                        if !same_card {
+                            competitor = Some((best_rms, best_r));
+                        }
+                        best = Some((rms, r));
+                    } else if !same_card && competitor.is_none_or(|(c_rms, _)| rms < c_rms) {
+                        competitor = Some((rms, r));
+                    }
+                }
+            }
+        }
+
+        let (best_rms, best) = best.expect("non-empty shortlist");
+        let best_ref = idx.card(best);
+        let competitor = competitor.map(|(rms, r)| {
+            let c = idx.card(r);
+            Candidate {
+                set: c.set.to_owned(),
+                number: c.number.to_owned(),
+                name: c.name.to_owned(),
+                category: c.category.to_owned(),
+                lang: c.lang.to_owned(),
+                rms,
+            }
+        });
 
         // Quantity badge.
         let b = profile.badge();
         let observed = canvas.sample((x + b.x) as f64, (y + b.y) as f64, b.w as f64, b.h as f64, b.w, b.h);
-        let ranked = badges.rank(&observed);
-        let (qty, qty_rms) = ranked[0];
-        let (qty_runner_up, qty_runner_up_rms) = ranked[1];
+        let ((qty, qty_rms), (qty_runner_up, qty_runner_up_rms)) = badges.top2(&observed);
 
-        let t = &self.thresholds;
         TileResult {
             qty,
-            set: best_ref.set.clone(),
-            number: best_ref.number.clone(),
-            name: best_ref.name.clone(),
-            category: best_ref.category.clone(),
-            lang: best_ref.lang.clone(),
+            set: best_ref.set.to_owned(),
+            number: best_ref.number.to_owned(),
+            name: best_ref.name.to_owned(),
+            category: best_ref.category.to_owned(),
+            lang: best_ref.lang.to_owned(),
             card_rms: best_rms,
             card_verdict: t.card(best_rms, competitor.as_ref().map(|c| c.rms), degrade),
             competitor,
@@ -644,11 +1784,9 @@ mod tests {
 
     #[test]
     fn card_scores_map_to_one_option_two_options_or_refusal() {
-        // Exactly on a limit is still accepted.
         assert_eq!(tile((11.0, 16.5), CLEAR, false).options(), lines(&[(4, "Best")]));
         assert_eq!(tile((11.0, 16.5f32.next_down()), CLEAR, false).options(), lines(&[(4, "Best"), (4, "Other")]));
         assert_eq!(tile((11.0f32.next_up(), 90.0), CLEAR, false).options(), Err(Refusal::UnreadableCard));
-        // Over the limit there is no choice to offer, however close the runner-up.
         assert_eq!(tile((11.0f32.next_up(), 11.1), CLEAR, false).options(), Err(Refusal::UnreadableCard));
 
         assert_eq!(tile((15.0, 22.5), CLEAR, true).options(), lines(&[(4, "Best")]));
@@ -666,7 +1804,6 @@ mod tests {
     fn unclear_card_and_quantity_offer_every_combination() {
         let both = tile((8.0, 9.0), (20.0, 21.0), false);
         assert_eq!(both.options(), lines(&[(4, "Best"), (1, "Best"), (4, "Other"), (1, "Other")]));
-        // An unreadable half refuses even when the other half would be a choice.
         assert_eq!(tile((8.0, 9.0), (26.0, 27.0), false).options(), Err(Refusal::UnreadableQuantity));
         assert_eq!(tile((12.0, 13.0), (26.0, 27.0), false).options(), Err(Refusal::UnreadableCard));
     }
@@ -697,5 +1834,174 @@ mod tests {
         assert_eq!(refusal(40, 0.0, 0.003f64.next_down(), 0), Some(Refusal::NotADeck));
         assert_eq!(refusal(40, 0.0, 0.9, 1), Some(Refusal::NotADeck));
         assert_eq!(refusal(41, 0.0, 0.9, 0), Some(Refusal::TooManyCards));
+    }
+
+    #[cfg(feature = "build-index")]
+    #[test]
+    fn shortlist_pruning_skips_distant_refs_but_keeps_ambiguous_competitors() {
+        let dir = std::env::temp_dir().join(format!("deck-prune-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let specs = [
+            ("Alpha", "1", [40u8, 80, 180]),
+            ("Alpha", "2", [48u8, 88, 176]),
+            ("Twin", "3", [43u8, 83, 183]),
+            ("Far", "4", [220u8, 200, 40]),
+        ];
+        let mut catalog = String::new();
+        for (i, (name, num, rgb)) in specs.iter().enumerate() {
+            let px: Vec<u8> = std::iter::repeat_n(*rgb, 136 * 192).flatten().collect();
+            crate::imageops::write_test_rgb_png(&dir.join(format!("{i}.png")), 136, 192, &px);
+            let entry = serde_json::json!({
+                "set": "TST", "number": num, "name": name, "category": "pokemon",
+                "images": { "en": format!("{i}.png") },
+            });
+            catalog += &format!("{entry}\n");
+        }
+        std::fs::write(dir.join("cards.jsonl"), catalog).unwrap();
+        let out = dir.join("index.bin");
+        crate::index::build(&dir, &["en".into()], &out).unwrap();
+        let index_bytes = std::fs::read(&out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let profile = &PROFILES[0]; // 8x1, tile 138x192
+        let blank_canvas_img = RgbImg::new(1280, 720);
+        let canvas = Canvas::new(&blank_canvas_img).unwrap();
+
+        let run_query = |rgb: [f32; 3]| -> (TileResult, [bool; 4]) {
+            let mut rec = Recognizer::new(Index::from_bytes(index_bytes.clone()).unwrap());
+            let mut tile_img = Img::new(CANON_W, CANON_H, 3);
+            for px in tile_img.px.as_chunks_mut::<3>().0 {
+                *px = rgb;
+            }
+            let mut scan = Scan::new(&rec.index, vec![crate::index::describe(&tile_img)]);
+            assert!(scan.advance(&rec.index, 1));
+            let cands = rec.prepare(&canvas, profile, scan);
+            let res = rec.tile(&canvas, profile, &cands, 0);
+            let decoded = std::array::from_fn(|r| rec.descriptors[&r].get().is_some());
+            (res, decoded)
+        };
+
+        let (far, decoded) = run_query([220.0, 200.0, 40.0]);
+        assert_eq!((far.name.as_str(), far.card_verdict), ("Far", Verdict::Certain));
+        assert_eq!(decoded, [false, false, false, true]);
+
+        let (amb, decoded) = run_query([41.0, 81.0, 181.0]);
+        assert_eq!((amb.name.as_str(), amb.card_verdict), ("Alpha", Verdict::Ambiguous));
+        assert_eq!(amb.competitor.as_ref().map(|c| c.name.as_str()), Some("Twin"));
+        assert!(!decoded[3], "distant candidate should have been pruned");
+
+        let (bad, _) = run_query([128.0, 128.0, 128.0]);
+        assert_eq!(bad.card_verdict, Verdict::Unreadable);
+    }
+
+    #[test]
+    fn simd_scan_matches_scalar_reference_and_is_block_order_independent() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || -> u8 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+
+        for &(plen, n_refs, n_tiles) in &[
+            (240usize, 0usize, 5usize),
+            (240, 12, 4),
+            (240, 32, 7),
+            (240, 33, 8),
+            (240, 2100, 40),
+            (1, 80, 9),
+            (15, 80, 5),
+            (16, 80, 4),
+            (31, 80, 6),
+            (241, 100, 9),
+            (2500, 60, 5),
+        ] {
+            let mut pooled: Vec<u8> = (0..n_refs * plen).map(|_| next()).collect();
+            let pooled_q: Vec<u8> = (0..n_tiles * plen).map(|_| next()).collect();
+            if n_refs > 50 && plen > 0 {
+                let src = pooled[10 * plen..11 * plen].to_vec();
+                for dup in [11, 20, 40, 45] {
+                    pooled[dup * plen..(dup + 1) * plen].copy_from_slice(&src);
+                }
+            }
+
+            let expected: Vec<Vec<usize>> = (0..n_tiles)
+                .map(|t| {
+                    let q = &pooled_q[t * plen..(t + 1) * plen];
+                    let mut scored: Vec<(u32, usize)> = (0..n_refs)
+                        .map(|r| {
+                            let v = &pooled[r * plen..(r + 1) * plen];
+                            let d: u32 = v.iter().zip(q).map(|(&x, &y)| u32::from(x.abs_diff(y))).sum();
+                            (d, r)
+                        })
+                        .collect();
+                    scored.sort_unstable();
+                    scored.truncate(SHORTLIST);
+                    scored.into_iter().map(|(_, r)| r).collect()
+                })
+                .collect();
+
+            let mut top_all = vec![TopK::new(); n_tiles];
+            simd_scan::scan_range(&pooled, 0, &pooled_q, plen, &mut top_all);
+            let got_all: Vec<Vec<usize>> = top_all.into_iter().map(TopK::into_sorted_refs).collect();
+            assert_eq!(got_all, expected, "single-range mismatch for plen={plen} n_refs={n_refs} n_tiles={n_tiles}");
+
+            let mut block_tops: Vec<Vec<TopK>> = Vec::new();
+            let step = 37;
+            let mut first = 0;
+            while first < n_refs {
+                let last = (first + step).min(n_refs);
+                let mut acc = vec![TopK::new(); n_tiles];
+                simd_scan::scan_range(&pooled[first * plen..last * plen], first, &pooled_q, plen, &mut acc);
+                block_tops.push(acc);
+                first = last;
+            }
+            let mut merged = vec![TopK::new(); n_tiles];
+            for b in block_tops.into_iter().rev() {
+                for (dst, src) in merged.iter_mut().zip(&b) {
+                    dst.merge(src);
+                }
+            }
+            let got_merged: Vec<Vec<usize>> = merged.into_iter().map(TopK::into_sorted_refs).collect();
+            assert_eq!(got_merged, expected, "merged mismatch for plen={plen} n_refs={n_refs} n_tiles={n_tiles}");
+        }
+    }
+
+    #[test]
+    fn badge_top2_matches_scalar_rank() {
+        let small = &*SMALL_BADGES;
+        let degraded = small.degraded(18, 21, 2);
+        let mut state = 0x1234_abcd_5678_ef90u64;
+        let mut next = || -> f32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) & 0xFF) as f32
+        };
+        let observed = Img { w: small.w, h: small.h, c: 3, px: (0..small.w * small.h * 3).map(|_| next()).collect() };
+        let mut scalar: Vec<(u32, f32)> = small
+            .templates
+            .iter()
+            .enumerate()
+            .map(|(q, t)| {
+                let (mut sum, mut n) = (0.0f32, 0usize);
+                for i in 0..small.w * small.h {
+                    if small.opaque[i] {
+                        for ch in 0..3 {
+                            let d = observed.px[i * 3 + ch] - t.px[i * 4 + ch];
+                            sum += d * d;
+                        }
+                        n += 3;
+                    }
+                }
+                (q as u32 + 1, (sum / n as f32).sqrt())
+            })
+            .collect();
+        scalar.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (best, second) = small.packed.top2(&observed);
+        assert_eq!(best.0, scalar[0].0);
+        assert_eq!(second.0, scalar[1].0);
+        assert!((best.1 - scalar[0].1).abs() <= best.1 * 1e-5 + 1e-5, "best {} vs {}", best.1, scalar[0].1);
+        assert!((second.1 - scalar[1].1).abs() <= second.1 * 1e-5 + 1e-5, "second {} vs {}", second.1, scalar[1].1);
+        // Sanity check degraded packed badges produce valid ordered scores.
+        let (db, ds) = degraded.top2(&observed);
+        assert!((1..=20).contains(&db.0) && (1..=20).contains(&ds.0) && db.0 != ds.0 && db.1 <= ds.1);
     }
 }

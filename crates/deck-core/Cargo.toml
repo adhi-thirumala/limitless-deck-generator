@@ -4,8 +4,17 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["parallel", "build-index"]
+parallel = ["dep:rayon"]
+build-index = ["dep:jpeg-encoder"]
+
 [dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-rayon = "1"
+image-webp = "0.2"
+jpeg-encoder = { version = "0.7", optional = true }
+png = "0.18"
+rayon = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zune-core = { version = "0.5.6", default-features = false }
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["x86", "neon", "std"] }

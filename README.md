@@ -62,6 +62,10 @@ clipboard. A card the recognizer cannot tell apart from another one is asked
 about instead of guessed. Everything runs in the browser, and nothing is
 downloaded or checked before the click.
 
+In Chrome, the extension keeps the card index in memory between copies, even
+when the background service worker stops. After five minutes without a request,
+it releases the index. The next copy loads it again.
+
 Run this from the repository root or `extension/` with Bun and Rust installed:
 
 ```sh

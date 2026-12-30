@@ -1,21 +1,66 @@
 //! C ABI over `deck-core` for the browser extension (`extension/lib/recognizer.ts`).
 //!
-//! Every call but `deck_alloc` and `deck_output` takes a buffer from
-//! `deck_alloc`, frees it, and returns the length of a JSON text that stays
-//! readable at `deck_output()` until the next call.
+//! `deck_read`, `deck_load_cards` and `deck_format` consume their input.
+//! A zero result means yield and call `deck_step`. A positive result is
+//! the length of the JSON at `deck_output()`, readable until the next call.
 
-use std::sync::Mutex;
+use std::mem::MaybeUninit;
 
 use deck_core::export::{DeckLine, ptcgl_text};
-use deck_core::recognize::{Line, Thresholds};
-use deck_core::{DeckRead, Index, Recognizer, check_layout};
+use deck_core::recognize::Line;
+use deck_core::{DeckReader, ReadStep};
 
-static RECOGNIZER: Mutex<Option<Recognizer>> = Mutex::new(None);
-static OUTPUT: Mutex<String> = Mutex::new(String::new());
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+struct State<T>(std::cell::RefCell<T>);
+
+// SAFETY: `wasm32` without `atomics` is strictly single-threaded.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+unsafe impl<T> Sync for State<T> {}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+impl<T> State<T> {
+    const fn new(value: T) -> Self {
+        Self(std::cell::RefCell::new(value))
+    }
+
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        f(&mut self.0.borrow_mut())
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+struct State<T>(std::sync::Mutex<T>);
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+impl<T> State<T> {
+    const fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        f(&mut self.0.lock().unwrap())
+    }
+}
+
+static ENGINE: State<DeckReader> = State::new(DeckReader::new());
+static OUTPUT: State<Vec<u8>> = State::new(Vec::new());
 
 #[unsafe(no_mangle)]
 pub extern "C" fn deck_alloc(len: usize) -> *mut u8 {
     Box::into_raw(Box::<[u8]>::new_uninit_slice(len)).cast()
+}
+
+/// Release an input that was never passed to a consuming call.
+///
+/// # Safety
+/// `ptr` must come from `deck_alloc(len)` and not be used again. The buffer
+/// need not be fully written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn deck_free(ptr: *mut u8, len: usize) {
+    let buf = std::ptr::slice_from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), len);
+    drop(unsafe { Box::from_raw(buf) });
 }
 
 /// # Safety
@@ -24,49 +69,58 @@ unsafe fn take(ptr: *mut u8, len: usize) -> Vec<u8> {
     unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec()
 }
 
-fn output(json: String) -> usize {
-    let len = json.len();
-    *OUTPUT.lock().unwrap() = json;
-    len
+fn output(write: impl FnOnce(&mut Vec<u8>)) -> usize {
+    OUTPUT.with(|out| {
+        out.clear();
+        write(out);
+        out.len()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn deck_output() -> *const u8 {
-    OUTPUT.lock().unwrap().as_ptr()
+    OUTPUT.with(|out| out.as_ptr())
 }
 
-/// `cards.bin` in; `null` or an error message out.
-///
-/// # Safety
-/// See `take`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn deck_load_cards(ptr: *mut u8, len: usize) -> usize {
-    let loaded = Index::from_bytes(unsafe { take(ptr, len) });
-    let error = loaded.map(|index| *RECOGNIZER.lock().unwrap() = Some(Recognizer::new(index))).err();
-    output(serde_json::json!(error.map(|e| e.to_string())).to_string())
+fn progress(step: ReadStep) -> usize {
+    match step {
+        ReadStep::More => 0,
+        ReadStep::NeedsCards => output(|out| out.extend_from_slice(b"null")),
+        ReadStep::Done(read) => output(|out| serde_json::to_writer(out, &read).expect("serializable")),
+    }
 }
 
-/// Image in; `null` for a complete deck export, otherwise the refusing `DeckRead`.
-///
-/// # Safety
-/// See `take`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn deck_check(ptr: *mut u8, len: usize) -> usize {
-    let refused = check_layout(&unsafe { take(ptr, len) }, &Thresholds::default())
-        .err()
-        .map(|reason| DeckRead::Refused { reason });
-    output(serde_json::to_string(&refused).expect("serializable"))
-}
-
-/// Image in, `DeckRead` out. Card data must be loaded.
+/// Start a read. `null` requests card data after layout, never before.
 ///
 /// # Safety
 /// See `take`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn deck_read(ptr: *mut u8, len: usize) -> usize {
-    let image = unsafe { take(ptr, len) };
-    let read = RECOGNIZER.lock().unwrap().as_ref().expect("card data is loaded").read(&image);
-    output(serde_json::to_string(&read).expect("serializable"))
+    progress(ENGINE.with(|engine| engine.read(&unsafe { take(ptr, len) })))
+}
+
+/// Advance a read after a zero result.
+#[unsafe(no_mangle)]
+pub extern "C" fn deck_step() -> usize {
+    progress(ENGINE.with(DeckReader::step))
+}
+
+/// Discard only the current read, including a layout waiting for card data.
+#[unsafe(no_mangle)]
+pub extern "C" fn deck_cancel() {
+    ENGINE.with(DeckReader::cancel);
+}
+
+/// `cards.bin` in; continue the pending read or return an index error message.
+///
+/// # Safety
+/// See `take`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn deck_load_cards(ptr: *mut u8, len: usize) -> usize {
+    match ENGINE.with(|engine| engine.load_cards(unsafe { take(ptr, len) })) {
+        Ok(()) => 0,
+        Err(e) => output(|out| serde_json::to_writer(out, &e.to_string()).expect("serializable")),
+    }
 }
 
 /// `Line[]` JSON in, import text (as a JSON string) out.
@@ -86,5 +140,5 @@ pub unsafe extern "C" fn deck_format(ptr: *mut u8, len: usize) -> usize {
             category: &l.card.category,
         })
         .collect();
-    output(serde_json::json!(ptcgl_text(&lines)).to_string())
+    output(|out| serde_json::to_writer(out, &ptcgl_text(&lines)).expect("serializable"))
 }
