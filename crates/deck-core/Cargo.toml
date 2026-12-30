@@ -12,6 +12,7 @@ build-index = ["dep:jpeg-encoder"]
 [dependencies]
 image-webp = "0.2"
 jpeg-encoder = { version = "0.7", optional = true }
+moxcms = { version = "0.8", default-features = false, features = ["in_place"] }
 png = "0.18"
 rayon = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }

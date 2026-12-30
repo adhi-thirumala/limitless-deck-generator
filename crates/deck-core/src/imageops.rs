@@ -490,7 +490,9 @@ pub fn resize(src: &Img, ow: usize, oh: usize) -> Img {
     resample(src, 0.0, 0.0, src.w as f64, src.h as f64, ow, oh)
 }
 
-fn decode_jpeg_raw(bytes: &[u8], max_dim: Option<u32>) -> Result<(usize, usize, Vec<u8>), DecodeError> {
+type Icc = Option<Vec<u8>>;
+
+fn decode_jpeg_raw(bytes: &[u8], max_dim: Option<u32>) -> Result<(usize, usize, Vec<u8>, Icc), DecodeError> {
     let options = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGB)
         .set_strict_mode(false)
@@ -508,10 +510,14 @@ fn decode_jpeg_raw(bytes: &[u8], max_dim: Option<u32>) -> Result<(usize, usize, 
     if rgb.len() != w * h * 3 {
         return Err(DecodeError::Decode("unexpected decoded JPEG buffer size".into()));
     }
-    Ok((w, h, rgb))
+    Ok((w, h, rgb, decoder.icc_profile()))
 }
 
-fn decode_png_raw(bytes: &[u8], max_dim: Option<u32>, alpha: bool) -> Result<(usize, usize, png::ColorType, Vec<u8>), DecodeError> {
+fn decode_png_raw(
+    bytes: &[u8],
+    max_dim: Option<u32>,
+    alpha: bool,
+) -> Result<(usize, usize, png::ColorType, Vec<u8>, Icc), DecodeError> {
     let max_bytes = max_dim.map_or(usize::MAX, |_| 128 * 1024 * 1024);
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: max_bytes });
     decoder.set_ignore_text_chunk(true);
@@ -532,10 +538,11 @@ fn decode_png_raw(bytes: &[u8], max_dim: Option<u32>, alpha: bool) -> Result<(us
     let mut buf = vec![0u8; buf_len];
     let out = reader.next_frame(&mut buf).map_err(|e| DecodeError::Decode(e.to_string()))?;
     buf.truncate(out.buffer_size());
-    Ok((w as usize, h as usize, out.color_type, buf))
+    let icc = reader.info().icc_profile.as_deref().map(<[u8]>::to_vec);
+    Ok((w as usize, h as usize, out.color_type, buf, icc))
 }
 
-fn decode_webp_raw(bytes: &[u8], max_dim: Option<u32>) -> Result<(usize, usize, bool, Vec<u8>), DecodeError> {
+fn decode_webp_raw(bytes: &[u8], max_dim: Option<u32>) -> Result<(usize, usize, bool, Vec<u8>, Icc), DecodeError> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| DecodeError::Decode(e.to_string()))?;
     let (w, h) = decoder.dimensions();
     if let Some(max) = max_dim
@@ -547,12 +554,24 @@ fn decode_webp_raw(bytes: &[u8], max_dim: Option<u32>) -> Result<(usize, usize, 
     let buf_len = decoder.output_buffer_size().ok_or_else(|| DecodeError::Decode("WebP size overflow".into()))?;
     let mut buf = vec![0u8; buf_len];
     decoder.read_image(&mut buf).map_err(|e| DecodeError::Decode(e.to_string()))?;
-    Ok((w as usize, h as usize, has_alpha, buf))
+    let icc = decoder.icc_profile().ok().flatten();
+    Ok((w as usize, h as usize, has_alpha, buf, icc))
+}
+
+/// The catalog and badge templates are sRGB, but screenshots can be tagged with
+/// a wider space such as Display P3. Like browsers, ignore an unusable profile.
+fn convert_to_srgb(rgb: &mut [u8], icc: &[u8]) -> Result<(), DecodeError> {
+    let Ok(profile) = moxcms::ColorProfile::new_from_slice(icc) else { return Ok(()) };
+    let srgb = moxcms::ColorProfile::new_srgb();
+    let Ok(transform) = profile.create_in_place_transform_8bit(moxcms::Layout::Rgb, &srgb, Default::default()) else {
+        return Ok(());
+    };
+    transform.transform(rgb).map_err(|e| DecodeError::Decode(e.to_string()))
 }
 
 /// Decode a PNG directly to premultiplied RGBA float pixels (used for embedded badges).
 pub fn decode_png_premultiplied_rgba(bytes: &[u8]) -> Result<Img, String> {
-    let (w, h, ct, buf) = decode_png_raw(bytes, None, true).map_err(|e| match e {
+    let (w, h, ct, buf, _) = decode_png_raw(bytes, None, true).map_err(|e| match e {
         DecodeError::Decode(s) => s,
         DecodeError::TooLarge(w, h) => format!("image {w}x{h} too large"),
     })?;
@@ -563,32 +582,33 @@ pub fn decode_png_premultiplied_rgba(bytes: &[u8]) -> Result<Img, String> {
     }
 }
 
-/// Decode a PNG, JPEG, or WebP image directly to 8-bit RGB, rejecting dimensions over `max_dim`.
+/// Decode a PNG, JPEG, or WebP image to 8-bit sRGB, rejecting dimensions over `max_dim`.
 pub fn decode_rgb_u8(bytes: &[u8], max_dim: u32) -> Result<RgbImg, DecodeError> {
-    match sniff_format(bytes).ok_or_else(|| DecodeError::Decode("unsupported image format".into()))? {
+    let (mut img, icc) = match sniff_format(bytes).ok_or_else(|| DecodeError::Decode("unsupported image format".into()))? {
         Format::Jpeg => {
-            let (w, h, px) = decode_jpeg_raw(bytes, Some(max_dim))?;
-            Ok(RgbImg { w, h, px })
+            let (w, h, px, icc) = decode_jpeg_raw(bytes, Some(max_dim))?;
+            (RgbImg { w, h, px }, icc)
         }
         Format::Png => {
-            let (w, h, ct, buf) = decode_png_raw(bytes, Some(max_dim), false)?;
-            match ct {
-                png::ColorType::Rgb => Ok(RgbImg { w, h, px: buf }),
-                png::ColorType::Rgba => Ok(RgbImg::from_rgba8(w, h, &buf)),
-                png::ColorType::Grayscale => Ok(RgbImg::from_luma8(w, h, &buf)),
-                png::ColorType::GrayscaleAlpha => Ok(RgbImg::from_luma_alpha8(w, h, &buf)),
-                other => Err(DecodeError::Decode(format!("unexpected PNG color type: {other:?}"))),
-            }
+            let (w, h, ct, buf, icc) = decode_png_raw(bytes, Some(max_dim), false)?;
+            let img = match ct {
+                png::ColorType::Rgb => RgbImg { w, h, px: buf },
+                png::ColorType::Rgba => RgbImg::from_rgba8(w, h, &buf),
+                png::ColorType::Grayscale => RgbImg::from_luma8(w, h, &buf),
+                png::ColorType::GrayscaleAlpha => RgbImg::from_luma_alpha8(w, h, &buf),
+                other => return Err(DecodeError::Decode(format!("unexpected PNG color type: {other:?}"))),
+            };
+            (img, icc)
         }
         Format::WebP => {
-            let (w, h, has_alpha, buf) = decode_webp_raw(bytes, Some(max_dim))?;
-            if has_alpha {
-                Ok(RgbImg::from_rgba8(w, h, &buf))
-            } else {
-                Ok(RgbImg { w, h, px: buf })
-            }
+            let (w, h, has_alpha, buf, icc) = decode_webp_raw(bytes, Some(max_dim))?;
+            (if has_alpha { RgbImg::from_rgba8(w, h, &buf) } else { RgbImg { w, h, px: buf } }, icc)
         }
+    };
+    if let Some(icc) = icc {
+        convert_to_srgb(&mut img.px, &icc)?;
     }
+    Ok(img)
 }
 
 /// Decode a PNG, JPEG, or WebP image to premultiplied RGBA float pixels (used by `index::build`).
@@ -601,11 +621,11 @@ pub fn decode_premultiplied_rgba(bytes: &[u8]) -> Result<Img, String> {
     match sniff_format(bytes).ok_or_else(|| "unsupported image format".to_string())? {
         Format::Png => decode_png_premultiplied_rgba(bytes),
         Format::Jpeg => {
-            let (w, h, rgb) = decode_jpeg_raw(bytes, None).map_err(map_err)?;
+            let (w, h, rgb, _) = decode_jpeg_raw(bytes, None).map_err(map_err)?;
             Ok(Img::from_rgb8_opaque_rgba(w, h, &rgb))
         }
         Format::WebP => {
-            let (w, h, has_alpha, buf) = decode_webp_raw(bytes, None).map_err(map_err)?;
+            let (w, h, has_alpha, buf, _) = decode_webp_raw(bytes, None).map_err(map_err)?;
             if has_alpha {
                 Ok(Img::from_rgba8_premultiplied(w, h, &buf))
             } else {
@@ -634,5 +654,25 @@ mod tests {
         let img = decode_rgb_u8(badge, 4096).unwrap();
         assert_eq!((img.w, img.h, img.px.len()), (39, 45, 39 * 45 * 3));
         assert!(matches!(decode_rgb_u8(badge, 40), Err(DecodeError::TooLarge(39, 45))));
+    }
+
+    #[test]
+    fn decode_rgb_converts_tagged_images_to_srgb() {
+        let decode = |icc: Vec<u8>| {
+            let mut info = png::Info::with_size(3, 1);
+            info.color_type = png::ColorType::Rgb;
+            info.icc_profile = Some(icc.into());
+            let mut png = Vec::new();
+            let mut writer = png::Encoder::with_info(&mut png, info).unwrap().write_header().unwrap();
+            writer.write_image_data(&[200, 60, 60, 60, 160, 90, 128, 128, 128]).unwrap();
+            writer.finish().unwrap();
+            decode_rgb_u8(&png, 4096).unwrap().px
+        };
+        // Expected values from LittleCMS.
+        let p3 = decode(moxcms::ColorProfile::new_display_p3().encode().unwrap());
+        for (got, want) in p3.iter().zip([217u8, 42, 52, 0, 163, 82, 128, 128, 128]) {
+            assert!(got.abs_diff(want) <= 2, "{p3:?}");
+        }
+        assert_eq!(decode(b"not a profile".to_vec()), [200, 60, 60, 60, 160, 90, 128, 128, 128]);
     }
 }

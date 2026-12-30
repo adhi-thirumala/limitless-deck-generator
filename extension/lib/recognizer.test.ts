@@ -186,6 +186,33 @@ describe("read", () => {
     expect(load.cards).toHaveBeenCalledTimes(1);
   });
 
+  test("reads a portrait screenshot with its last row centered", async () => {
+    const [columns, gap] = [6, 6];
+    const [w, h] = [columns * (105 + gap) + gap, 5 * (146 + gap) + gap];
+    const rgb = new Uint8Array(w * h * 3).fill(20);
+    const places = RECTS.map((rect, i) => {
+      const row = Math.floor(i / columns);
+      const missing = columns - Math.min(columns, RECTS.length - row * columns);
+      const x = gap + (i % columns) * (rect.w + gap) + (missing * (rect.w + gap)) / 2;
+      const y = gap + row * (rect.h + gap);
+      const tile = crop(deck, rect);
+      for (let line = 0; line < rect.h; line++) {
+        rgb.set(tile.rgb.subarray(line * rect.w * 3, (line + 1) * rect.w * 3), ((y + line) * w + x) * 3);
+      }
+      return { x, y };
+    });
+    const { read } = recognizer(async () => allCards);
+    const result = await read(encodePng({ w, h, rgb }));
+    if (result.outcome !== "deck") throw new Error(result.reason);
+    expect(result.tiles.map((t) => t.options)).toEqual(
+      QUANTITIES.map((qty, i) => [line(qty, `Card ${i}`, "TST", String(i), "pokemon")]),
+    );
+    result.tiles.forEach(({ rect }, i) => {
+      expect(Math.abs((rect.x * w) / 1280 - places[i]!.x)).toBeLessThan(1.5);
+      expect(Math.abs((rect.y * h) / 720 - places[i]!.y)).toBeLessThan(1.5);
+    });
+  });
+
   test("loads everything once for simultaneous reads", async () => {
     const { read, load } = recognizer(async () => allCards);
     const reads = await Promise.all([read(slopbox), read(slopbox), read(garbage)]);

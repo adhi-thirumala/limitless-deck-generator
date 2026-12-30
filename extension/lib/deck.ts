@@ -9,7 +9,7 @@ export type Card = {
 
 export type Line = { qty: number; card: Card };
 
-/** Rectangle in ImgGen canvas units (the full image is always 1280x720). */
+/** Rectangle normalized to 1280x720, even for portrait images. */
 export type Rect = { x: number; y: number; w: number; h: number };
 
 /** One card slot. A single option is certain; several mean the user has to pick. */

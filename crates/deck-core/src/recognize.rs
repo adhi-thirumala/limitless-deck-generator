@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::export::{self, DeckLine};
 use crate::imageops::{self, DecodeError, Img, Plan, RgbImg};
 use crate::index::{CANON_H, CANON_W, DESC_LEN, Degrader, Index};
-use crate::layout::{self, Canvas, LayoutFit, Profile};
+use crate::layout::{self, Canvas, Layout, Profile};
+
+mod grid_badge;
 
 const BADGES: [&[u8]; 20] = [
     include_bytes!("../assets/badges/1.png"), include_bytes!("../assets/badges/2.png"),
@@ -91,7 +93,8 @@ impl Thresholds {
     }
 
     /// Reason and refusal for a fitted layout that cannot be read.
-    fn layout_problem(&self, fit: &LayoutFit) -> Option<(&'static str, Refusal)> {
+    fn layout_problem(&self, layout: &Layout) -> Option<(&'static str, Refusal)> {
+        let Layout::Export(fit) = layout else { return None };
         if fit.mismatch > self.layout_max_mismatch || fit.empty_tiles > 0 {
             Some(("layout_not_recognized", Refusal::NotADeck))
         } else if fit.runner_up - fit.mismatch < self.layout_min_margin {
@@ -130,7 +133,7 @@ pub struct Tile {
     pub options: Vec<Line>,
 }
 
-/// Tile rectangle in 1280x720 canvas units.
+/// Tile rectangle normalized to a 1280x720 coordinate space, regardless of aspect ratio.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Rect {
     pub x: usize,
@@ -451,12 +454,26 @@ enum Job {
 
 struct PreparedDeck {
     img: RgbImg,
-    fit: LayoutFit,
+    layout: Layout,
 }
 
 impl PreparedDeck {
     fn canvas(&self) -> Canvas<'_> {
-        Canvas::new(&self.img).expect("checked canvas")
+        self.layout.canvas(&self.img)
+    }
+
+    fn rect(&self, i: usize) -> Rect {
+        let b = self.layout.bounds(i);
+        let (sx, sy) = match self.layout {
+            Layout::Export(_) => (1.0, 1.0),
+            Layout::Grid(_) => (layout::CANVAS_W as f64 / self.img.w as f64, layout::CANVAS_H as f64 / self.img.h as f64),
+        };
+        Rect {
+            x: (b.x * sx).round() as usize,
+            y: (b.y * sy).round() as usize,
+            w: (b.w * sx).round() as usize,
+            h: (b.h * sy).round() as usize,
+        }
     }
 }
 
@@ -502,15 +519,15 @@ impl DeckReader {
         match std::mem::take(&mut self.job) {
             Job::Idle => panic!("expected a pending read"),
             Job::Fit(img) => {
-                let Some(canvas) = Canvas::new(&img) else {
+                let thresholds = Thresholds::default();
+                let Some(layout) = Layout::detect(&img, thresholds.layout_max_mismatch) else {
                     return ReadStep::Done(DeckRead::Refused { reason: Refusal::NotADeck });
                 };
-                let fit = layout::fit(&canvas);
-                if let Some((_, reason)) = Thresholds::default().layout_problem(&fit) {
+                if let Some((_, reason)) = thresholds.layout_problem(&layout) {
                     return ReadStep::Done(DeckRead::Refused { reason });
                 }
-                let queries = Vec::with_capacity(fit.tiles);
-                self.job = Job::Sample(PreparedDeck { img, fit }, queries);
+                let queries = Vec::with_capacity(layout.len());
+                self.job = Job::Sample(PreparedDeck { img, layout }, queries);
                 if self.recognizer.is_none() {
                     return ReadStep::NeedsCards;
                 }
@@ -521,9 +538,9 @@ impl DeckReader {
                     return ReadStep::NeedsCards;
                 };
                 let canvas = deck.canvas();
-                let end = (queries.len() + 5).min(deck.fit.tiles);
-                queries.extend((queries.len()..end).map(|i| query(&canvas, deck.fit.profile, i)));
-                self.job = if end == deck.fit.tiles {
+                let end = (queries.len() + 5).min(deck.layout.len());
+                queries.extend((queries.len()..end).map(|i| query(&canvas, &deck.layout, i)));
+                self.job = if end == deck.layout.len() {
                     Job::Scan(deck, Scan::new(&recognizer.index, queries))
                 } else {
                     Job::Sample(deck, queries)
@@ -532,8 +549,8 @@ impl DeckReader {
             Job::Scan(deck, mut scan) => {
                 let recognizer = self.recognizer.as_mut().expect("loaded index");
                 self.job = if scan.advance(&recognizer.index, 3) {
-                    let candidates = recognizer.prepare(&deck.canvas(), deck.fit.profile, scan);
-                    let tiles = Vec::with_capacity(deck.fit.tiles);
+                    let candidates = recognizer.prepare(&deck.canvas(), &deck.layout, scan);
+                    let tiles = Vec::with_capacity(deck.layout.len());
                     Job::Score(deck, candidates, tiles)
                 } else {
                     Job::Scan(deck, scan)
@@ -541,17 +558,14 @@ impl DeckReader {
             }
             Job::Score(deck, candidates, mut tiles) => {
                 let recognizer = self.recognizer.as_ref().expect("loaded index");
-                let profile = deck.fit.profile;
                 let i = tiles.len();
-                let tile = recognizer.tile(&deck.canvas(), profile, &candidates, i);
+                let tile = recognizer.tile(&deck.canvas(), &deck.layout, &candidates, i);
                 let options = match tile.options() {
                     Ok(options) => options,
                     Err(reason) => return ReadStep::Done(DeckRead::Refused { reason }),
                 };
-                let (x, y) = profile.tile_origin(i);
-                let rect = Rect { x, y, w: profile.tile_w, h: profile.tile_h };
-                tiles.push(Tile { rect, options });
-                if tiles.len() == deck.fit.tiles {
+                tiles.push(Tile { rect: deck.rect(i), options });
+                if tiles.len() == deck.layout.len() {
                     return ReadStep::Done(DeckRead::Deck { tiles });
                 }
                 self.job = Job::Score(deck, candidates, tiles);
@@ -561,10 +575,9 @@ impl DeckReader {
     }
 }
 
-fn query(canvas: &Canvas, profile: &Profile, i: usize) -> Vec<u8> {
-    let (x, y) = profile.tile_origin(i);
-    let (w, h) = (profile.tile_w as f64, profile.tile_h as f64);
-    canvas.sample_desc(x as f64, y as f64, w, h)
+fn query(canvas: &Canvas, layout: &Layout, i: usize) -> Vec<u8> {
+    let b = layout.bounds(i);
+    canvas.sample_desc(b.x, b.y, b.w, b.h)
 }
 
 /// Fixed-capacity running top-`SHORTLIST` smallest `(distance, ref_idx)` pairs.
@@ -1502,26 +1515,33 @@ impl Recognizer {
             tiles: Vec::new(),
             text: None,
         };
-        let Some(canvas) = Canvas::new(img) else {
+        let Some(layout) = Layout::detect(img, self.thresholds.layout_max_mismatch) else {
             return refuse("not_an_imggen_canvas");
         };
-        let fit = layout::fit(&canvas);
         let mut out = Recognition {
             outcome: "unreadable",
             reason: None,
-            layout: Some(fit.profile.name),
-            layout_mismatch: fit.mismatch,
-            layout_runner_up: fit.runner_up,
+            layout: None,
+            layout_mismatch: 0.0,
+            layout_runner_up: 0.0,
             tiles: Vec::new(),
             text: None,
         };
-        if let Some((reason, _)) = self.thresholds.layout_problem(&fit) {
+        match &layout {
+            Layout::Export(fit) => {
+                out.layout = Some(fit.profile.name);
+                out.layout_mismatch = fit.mismatch;
+                out.layout_runner_up = fit.runner_up;
+            }
+            Layout::Grid(_) => out.layout = Some("grid"),
+        }
+        if let Some((reason, _)) = self.thresholds.layout_problem(&layout) {
             out.reason = Some(reason.into());
             return out;
         }
         // Every tile is evaluated (its scores are reported even on refusal);
         // the first failing tile decides the refusal reason.
-        out.tiles = self.tiles(&canvas, &fit);
+        out.tiles = self.tiles(&layout.canvas(img), &layout);
         out.reason = out.tiles.iter().enumerate().find_map(|(i, tile)| tile.problem(i));
         if out.reason.is_some() {
             return out;
@@ -1542,31 +1562,24 @@ impl Recognizer {
         out
     }
 
-    fn tiles(&mut self, canvas: &Canvas, fit: &LayoutFit) -> Vec<TileResult> {
+    fn tiles(&mut self, canvas: &Canvas, layout: &Layout) -> Vec<TileResult> {
+        let indices = 0..layout.len();
         #[cfg(feature = "parallel")]
-        let queries: Vec<Vec<u8>> = (0..fit.tiles).into_par_iter().map(|i| query(canvas, fit.profile, i)).collect();
-        #[cfg(not(feature = "parallel"))]
-        let queries: Vec<Vec<u8>> = (0..fit.tiles).map(|i| query(canvas, fit.profile, i)).collect();
+        let indices = indices.into_par_iter();
+        let queries = indices.clone().map(|i| query(canvas, layout, i)).collect();
         let mut scan = Scan::new(&self.index, queries);
         scan.advance(&self.index, self.index.len().div_ceil(BLOCK));
-        let candidates = self.prepare(canvas, fit.profile, scan);
-        #[cfg(feature = "parallel")]
-        {
-            (0..fit.tiles).into_par_iter().map(|i| self.tile(canvas, fit.profile, &candidates, i)).collect()
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            (0..fit.tiles).map(|i| self.tile(canvas, fit.profile, &candidates, i)).collect()
-        }
+        let candidates = self.prepare(canvas, layout, scan);
+        indices.map(|i| self.tile(canvas, layout, &candidates, i)).collect()
     }
 
     fn badges(profile: &Profile) -> &'static BadgeSet {
         if profile.badge().w == 39 { &LARGE_BADGES } else { &SMALL_BADGES }
     }
 
-    fn prepare(&mut self, canvas: &Canvas, profile: &Profile, scan: Scan) -> Candidates {
-        let base_badges = Self::badges(profile);
-        let degraded_badges = if canvas.sx < 0.95 {
+    fn prepare(&mut self, canvas: &Canvas, layout: &Layout, scan: Scan) -> Candidates {
+        let degraded_badges = if let Layout::Export(fit) = layout && canvas.sx < 0.95 {
+            let base_badges = Self::badges(fit.profile);
             let lw = ((base_badges.w as f64 * canvas.sx).round() as usize).max(1);
             let lh = ((base_badges.h as f64 * canvas.sy).round() as usize).max(1);
             let r = (1.0 / canvas.sx.min(canvas.sy)).ceil() as isize;
@@ -1587,8 +1600,9 @@ impl Recognizer {
         // When the input tile is not comfortably sharper than the canonical
         // size, references are blurred the same way (down to the input's
         // resolution and back) so scores stay comparable.
-        let src_w = (profile.tile_w as f64 * canvas.sx).round() as usize;
-        let src_h = (profile.tile_h as f64 * canvas.sy).round() as usize;
+        let first = layout.bounds(0);
+        let src_w = (first.w * canvas.sx).round() as usize;
+        let src_h = (first.h * canvas.sy).round() as usize;
         let degrade = src_w * 4 < CANON_W * 5;
         let degrader = degrade.then(|| Degrader::new(src_w, src_h));
         // Upper bound on `pooled_l2(query, ref_pooled) - distance(query, target_ref)`
@@ -1623,11 +1637,9 @@ impl Recognizer {
         Candidates { queries, pooled_exact_q, shortlists, degraded_badges, degrader, shared_degraded, lb_slack }
     }
 
-    fn tile(&self, canvas: &Canvas, profile: &Profile, candidates: &Candidates, i: usize) -> TileResult {
+    fn tile(&self, canvas: &Canvas, layout: &Layout, candidates: &Candidates, i: usize) -> TileResult {
         let query = &candidates.queries[i];
         let short = &candidates.shortlists[i];
-        let badges = candidates.degraded_badges.as_deref().unwrap_or_else(|| &Self::badges(profile).packed);
-        let (x, y) = profile.tile_origin(i);
         let idx = &self.index;
         let degrade = candidates.degrader.is_some();
         let t = &self.thresholds;
@@ -1716,10 +1728,16 @@ impl Recognizer {
             }
         });
 
-        // Quantity badge.
-        let b = profile.badge();
-        let observed = canvas.sample((x + b.x) as f64, (y + b.y) as f64, b.w as f64, b.h as f64, b.w, b.h);
-        let ((qty, qty_rms), (qty_runner_up, qty_runner_up_rms)) = badges.top2(&observed);
+        let ((qty, qty_rms), (qty_runner_up, qty_runner_up_rms)) = match layout {
+            Layout::Export(fit) => {
+                let badges = candidates.degraded_badges.as_deref().unwrap_or_else(|| &Self::badges(fit.profile).packed);
+                let (x, y) = fit.profile.tile_origin(i);
+                let b = fit.profile.badge();
+                let observed = canvas.sample((x + b.x) as f64, (y + b.y) as f64, b.w as f64, b.h as f64, b.w, b.h);
+                badges.top2(&observed)
+            }
+            Layout::Grid(tiles) => grid_badge::read(canvas.img, tiles[i]),
+        };
 
         TileResult {
             qty,
@@ -1742,7 +1760,7 @@ impl Recognizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::PROFILES;
+    use crate::layout::{LayoutFit, PROFILES};
 
     fn card(name: &str) -> Card {
         Card { set: "TWM".into(), number: "25".into(), name: name.into(), category: "pokemon".into() }
@@ -1826,7 +1844,7 @@ mod tests {
         let t = Thresholds::default();
         let refusal = |tiles: usize, mismatch: f64, runner_up: f64, empty_tiles: usize| {
             let profile = PROFILES.iter().find(|p| tiles <= p.max_tiles).unwrap();
-            t.layout_problem(&LayoutFit { profile, tiles, mismatch, runner_up, empty_tiles }).map(|(_, r)| r)
+            t.layout_problem(&Layout::Export(LayoutFit { profile, tiles, mismatch, runner_up, empty_tiles })).map(|(_, r)| r)
         };
         assert_eq!(refusal(40, 0.05, 0.9, 0), None);
         assert_eq!(refusal(40, 0.05f64.next_up(), 0.9, 0), Some(Refusal::NotADeck));
@@ -1863,7 +1881,7 @@ mod tests {
         let index_bytes = std::fs::read(&out).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let profile = &PROFILES[0]; // 8x1, tile 138x192
+        let layout = Layout::Export(LayoutFit { profile: &PROFILES[0], tiles: 1, mismatch: 0.0, runner_up: 1.0, empty_tiles: 0 });
         let blank_canvas_img = RgbImg::new(1280, 720);
         let canvas = Canvas::new(&blank_canvas_img).unwrap();
 
@@ -1875,8 +1893,8 @@ mod tests {
             }
             let mut scan = Scan::new(&rec.index, vec![crate::index::describe(&tile_img)]);
             assert!(scan.advance(&rec.index, 1));
-            let cands = rec.prepare(&canvas, profile, scan);
-            let res = rec.tile(&canvas, profile, &cands, 0);
+            let cands = rec.prepare(&canvas, &layout, scan);
+            let res = rec.tile(&canvas, &layout, &cands, 0);
             let decoded = std::array::from_fn(|r| rec.descriptors[&r].get().is_some());
             (res, decoded)
         };

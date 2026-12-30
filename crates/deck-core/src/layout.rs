@@ -1,8 +1,7 @@
-//! ImgGen export layouts, measured from real renders (1280x720 canvas).
-//!
-//! The renderer picks the layout from the number of distinct cards ("tiles").
-//! Tiles fill rows left to right. Above 40 tiles the fifth row is cut off by
-//! the canvas edge, so those exports cannot be read completely.
+//! ImgGen exports use a fixed 1280x720 canvas. Screenshots can reflow cards
+//! into a different number of columns and center the last row.
+
+mod grid;
 
 use crate::imageops::{Img, Plan, RgbImg, horiz_rgb_u8, resample_rgb_u8};
 use crate::index::{CANON_H, CANON_W, CHROMA_H, CHROMA_LEN, CHROMA_W, DESC_LEN, LUMA_LEN, describe_row_pair};
@@ -164,6 +163,58 @@ pub struct LayoutFit {
     pub runner_up: f64,
     /// Tiles of the chosen hypothesis that are mostly background.
     pub empty_tiles: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bounds {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub(crate) enum Layout {
+    Export(LayoutFit),
+    Grid(Vec<Bounds>),
+}
+
+impl Layout {
+    pub fn detect(img: &RgbImg, max_mismatch: f64) -> Option<Self> {
+        let export = Canvas::new(img).map(|canvas| fit(&canvas));
+        // Never reinterpret a close, ambiguous or truncated export as a shorter deck.
+        if export.as_ref().is_none_or(|f| f.mismatch > max_mismatch)
+            && let Some(tiles) = grid::detect(img)
+        {
+            return Some(Self::Grid(tiles));
+        }
+        export.map(Self::Export)
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Export(fit) => fit.tiles,
+            Self::Grid(tiles) => tiles.len(),
+        }
+    }
+
+    pub fn canvas<'a>(&self, img: &'a RgbImg) -> Canvas<'a> {
+        match self {
+            Self::Export(_) => Canvas::new(img).expect("checked export"),
+            Self::Grid(_) => Canvas { img, sx: 1.0, sy: 1.0 },
+        }
+    }
+
+    /// Coordinates in this layout's canvas units, source pixels for a detected grid.
+    pub fn bounds(&self, i: usize) -> Bounds {
+        match self {
+            Self::Export(fit) => {
+                let p = fit.profile;
+                let (x, y) = p.tile_origin(i);
+                Bounds { x: x as f64, y: y as f64, w: p.tile_w as f64, h: p.tile_h as f64 }
+            }
+            Self::Grid(tiles) => tiles[i],
+        }
+    }
 }
 
 const GRID: usize = 2; // fit on a 640x360 foreground map; 6 px gaps keep whole cells

@@ -27,7 +27,7 @@ const HOST = "copy-decklist";
 const DECK_SIZE = 60;
 const AUTO_CLOSE_MS = 5000;
 const CANVAS = { w: 1280, h: 720 };
-const CROP_WIDTH = 132;
+const CROP = { w: 132, h: 184 };
 
 const PROBLEMS: Record<Problem, { title: string; detail: string }> = {
   not_a_deck: {
@@ -229,13 +229,14 @@ function describeQuestion(state: Extract<State, { kind: "question" }>): Content 
 }
 
 function crop(imageUrl: string, { rect }: Tile): HTMLElement {
-  const scale = CROP_WIDTH / rect.w;
+  const sx = CROP.w / rect.w;
+  const sy = CROP.h / rect.h;
   const box = el("div", { className: "crop", role: "img", ariaLabel: "Card from the photo" });
-  box.style.width = `${CROP_WIDTH}px`;
-  box.style.height = `${rect.h * scale}px`;
+  box.style.width = `${CROP.w}px`;
+  box.style.height = `${CROP.h}px`;
   box.style.backgroundImage = `url(${JSON.stringify(imageUrl)})`;
-  box.style.backgroundSize = `${CANVAS.w * scale}px ${CANVAS.h * scale}px`;
-  box.style.backgroundPosition = `${-rect.x * scale}px ${-rect.y * scale}px`;
+  box.style.backgroundSize = `${CANVAS.w * sx}px ${CANVAS.h * sy}px`;
+  box.style.backgroundPosition = `${-rect.x * sx}px ${-rect.y * sy}px`;
   return box;
 }
 

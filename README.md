@@ -1,9 +1,10 @@
 # limitless-deck-generator
 
-Turns a Limitless TCG **ImgGen** deck image back into an importable decklist.
+Turns a Limitless TCG **ImgGen** deck image, or a screenshot of the same cards in
+another grid, back into an importable decklist.
 
-The recognizer is deterministic (no trained model): it recovers the renderer's
-grid, matches every card against a reference catalog, reads each quantity badge
+The recognizer is deterministic (no trained model): it recovers the card grid,
+matches every card against a reference catalog, reads each quantity badge
 against the renderer's own badge images, and either returns the complete list or
 refuses (`unreadable`). It never returns a partial or guessed list.
 
@@ -144,6 +145,11 @@ Measured from ImgGen exports (1280x720, background RGB 20):
 | 31-40 | 10 | 110x153 | |
 | 41+ | 10 | 110x153 | 5th row cut off by the canvas: refused |
 
+Other images are read as a screenshot when equally sized cards form at least two
+rows on the dark background. Any number of columns works, and the last row can be
+left-aligned or centered. JPEG, PNG and WebP images with an embedded color
+profile, such as Display P3, are converted to sRGB before matching.
+
 - Card tiles are the Limitless `SM` card images resized to the tile.
 - Quantity badges exist only for 1-20 (39x45, scaled to 33x38 on 10-column
   layouts); larger quantities render with no badge and are refused.
@@ -155,6 +161,9 @@ Measured from ImgGen exports (1280x720, background RGB 20):
 - Cards missing from the catalog (e.g. a set released after the last catalog
   build) can only be rejected by the absolute score limit, which is weaker on
   small (680px) images. Rebuild the catalog when new sets release.
+- A screenshot cropped exactly between two rows looks like a smaller deck. The
+  extension shows the card count whenever it is not 60. The CLI prints the list
+  without a warning.
 - Same-name printings are treated as interchangeable when their images are
   nearly identical; gameplay text is not compared.
 - Import set codes are verified against the Limitless parser, not PTCGL itself.
