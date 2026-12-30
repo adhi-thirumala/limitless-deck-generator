@@ -2,7 +2,14 @@ import { Cause, Effect, Fiber, Schedule } from "effect";
 import { browser } from "wxt/browser";
 import { defineBackground } from "wxt/utils/define-background";
 import { type Click, makeCopyOwner } from "../lib/copy-owner";
-import { formatDeck, type PhotoAnswer, type Replaced, type ToBackground, type ToOverlay } from "../lib/deck";
+import {
+  formatDeck,
+  PHOTO_URL_PREFIX,
+  type PhotoAnswer,
+  type Replaced,
+  type ToBackground,
+  type ToOverlay,
+} from "../lib/deck";
 import { offscreenRecognition } from "../lib/offscreen";
 import { makeRecognition, type Recognition } from "../lib/recognition";
 
@@ -112,6 +119,6 @@ async function createMenu() {
     id: "copy-decklist",
     title: "Copy decklist",
     contexts: ["image"],
-    targetUrlPatterns: ["https://pbs.twimg.com/media/*"],
+    targetUrlPatterns: [`${PHOTO_URL_PREFIX}*`],
   });
 }

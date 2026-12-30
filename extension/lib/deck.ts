@@ -26,6 +26,8 @@ export type DeckRead =
   | { outcome: "deck"; tiles: Tile[] }
   | { outcome: "refused"; reason: Refusal };
 
+export const PHOTO_URL_PREFIX = "https://pbs.twimg.com/media/";
+
 export type PhotoAnswer =
   | { type: "read"; imageUrl: string; read: DeckRead }
   | { type: "failed"; reason: "download" | "internal" };

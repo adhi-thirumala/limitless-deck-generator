@@ -58,10 +58,12 @@ results on all evaluation sets.
 
 ## Browser extension
 
-Right-click a photo on X, choose "Copy decklist", and the import text is on the
-clipboard. A card the recognizer cannot tell apart from another one is asked
-about instead of guessed. Everything runs in the browser, and nothing is
-downloaded or checked before the click.
+Allow the extension to run on `x.com`, then refresh any open X tabs. Right-click
+a post photo to open the browser's menu instead of X's photo menu. Choose
+"Copy decklist" to copy the import text to the clipboard.
+
+The extension only downloads and checks the photo after you choose "Copy decklist".
+It runs in the browser and asks you to choose between cards it cannot tell apart.
 
 In Chrome, the extension keeps the card index in memory between copies, even
 when the background service worker stops. After five minutes without a request,
