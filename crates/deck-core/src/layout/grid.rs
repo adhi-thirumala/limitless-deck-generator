@@ -5,14 +5,132 @@ use std::ops::Range;
 
 use super::{BACKGROUND, Bounds, CANON_W, RgbImg};
 
+const BG_LUMA: u8 = BACKGROUND[0] as u8;
+const CONTRAST_FLOOR: u8 = 14;
+
 // Use luma so JPEG chroma bleed doesn't fill the narrow gaps between cards.
+#[inline(always)]
 fn contrast([r, g, b]: [u8; 3]) -> u32 {
-    let luma = (5 * u32::from(r) + 9 * u32::from(g) + 2 * u32::from(b)) / 16;
-    luma.abs_diff(BACKGROUND[0] as u32).saturating_sub(14)
+    let luma = (5 * u32::from(r) + 9 * u32::from(g) + 2 * u32::from(b)) >> 4;
+    luma.abs_diff(u32::from(BG_LUMA)).saturating_sub(u32::from(CONTRAST_FLOOR))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn contrast16_simd128(a: std::arch::wasm32::v128, b: std::arch::wasm32::v128, c: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+    // Deinterleave 16 RGB pixels (48 bytes) packed across 3 v128 vectors.
+    // a: 0..16, b: 16..32, c: 32..48
+    // r: [0,3,6,9,12,15 | 18,21,24,27,30 | 33,36,39,42,45]
+    let r_ab = i8x16_shuffle::<0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 0, 0, 0, 0, 0>(a, b);
+    let r = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 20, 23, 26, 29>(r_ab, c);
+    // g: [1,4,7,10,13 | 16,19,22,25,28,31 | 34,37,40,43,46]
+    let g_ab = i8x16_shuffle::<1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0>(a, b);
+    let g = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 21, 24, 27, 30>(g_ab, c);
+    // b: [2,5,8,11,14 | 17,20,23,26,29 | 32,35,38,41,44,47]
+    let b_ab = i8x16_shuffle::<2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0>(a, b);
+    let bl = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31>(b_ab, c);
+
+    let w5 = i16x8_splat(5);
+    let w9 = i16x8_splat(9);
+    let r_lo = u16x8_extend_low_u8x16(r);
+    let g_lo = u16x8_extend_low_u8x16(g);
+    let b_lo = u16x8_extend_low_u8x16(bl);
+    let l_lo = u16x8_shr(
+        i16x8_add(i16x8_add(i16x8_mul(r_lo, w5), i16x8_mul(g_lo, w9)), i16x8_shl(b_lo, 1)),
+        4,
+    );
+
+    let r_hi = u16x8_extend_high_u8x16(r);
+    let g_hi = u16x8_extend_high_u8x16(g);
+    let b_hi = u16x8_extend_high_u8x16(bl);
+    let l_hi = u16x8_shr(
+        i16x8_add(i16x8_add(i16x8_mul(r_hi, w5), i16x8_mul(g_hi, w9)), i16x8_shl(b_hi, 1)),
+        4,
+    );
+
+    let luma = u8x16_narrow_i16x8(l_lo, l_hi);
+    let bg = u8x16_splat(BG_LUMA);
+    let floor = u8x16_splat(CONTRAST_FLOOR);
+    let diff = i8x16_sub(u8x16_max(luma, bg), u8x16_min(luma, bg));
+    u8x16_sub_sat(diff, floor)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn row_contrast_sum(line: &[[u8; 3]]) -> u32 {
+    use std::arch::wasm32::*;
+    let bytes: &[u8] = line.as_flattened();
+    let mut acc = i32x4_splat(0);
+    let mut chunks = bytes.chunks_exact(48);
+    for ch in &mut chunks {
+        let ptr = ch.as_ptr();
+        let a = unsafe { v128_load(ptr.cast()) };
+        let b = unsafe { v128_load(ptr.add(16).cast()) };
+        let c = unsafe { v128_load(ptr.add(32).cast()) };
+        let cv = contrast16_simd128(a, b, c);
+        let p16 = u16x8_extadd_pairwise_u8x16(cv);
+        acc = i32x4_add(acc, u32x4_extadd_pairwise_u16x8(p16));
+    }
+    let mut sum = (i32x4_extract_lane::<0>(acc) as u32)
+        + (i32x4_extract_lane::<1>(acc) as u32)
+        + (i32x4_extract_lane::<2>(acc) as u32)
+        + (i32x4_extract_lane::<3>(acc) as u32);
+    for &px in chunks.remainder().as_chunks::<3>().0 {
+        sum += contrast(px);
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn add_row_contrast(line: &[[u8; 3]], projection: &mut [u32]) {
+    use std::arch::wasm32::*;
+    let bytes: &[u8] = line.as_flattened();
+    let n16 = line.len() / 16;
+    let bptr = bytes.as_ptr();
+    let pptr = projection.as_mut_ptr();
+    for i in 0..n16 {
+        let off = i * 48;
+        let a = unsafe { v128_load(bptr.add(off).cast()) };
+        let b = unsafe { v128_load(bptr.add(off + 16).cast()) };
+        let c = unsafe { v128_load(bptr.add(off + 32).cast()) };
+        let cv = contrast16_simd128(a, b, c);
+        let lo16 = u16x8_extend_low_u8x16(cv);
+        let hi16 = u16x8_extend_high_u8x16(cv);
+        let base = i * 16;
+        unsafe {
+            let p0 = pptr.add(base).cast();
+            v128_store(p0, i32x4_add(v128_load(p0), u32x4_extend_low_u16x8(lo16)));
+            let p1 = pptr.add(base + 4).cast();
+            v128_store(p1, i32x4_add(v128_load(p1), u32x4_extend_high_u16x8(lo16)));
+            let p2 = pptr.add(base + 8).cast();
+            v128_store(p2, i32x4_add(v128_load(p2), u32x4_extend_low_u16x8(hi16)));
+            let p3 = pptr.add(base + 12).cast();
+            v128_store(p3, i32x4_add(v128_load(p3), u32x4_extend_high_u16x8(hi16)));
+        }
+    }
+    let tail = n16 * 16;
+    for (sum, &pixel) in projection[tail..].iter_mut().zip(&line[tail..]) {
+        *sum += contrast(pixel);
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn row_contrast_sum(line: &[[u8; 3]]) -> u32 {
+    line.iter().copied().map(contrast).sum()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn add_row_contrast(line: &[[u8; 3]], projection: &mut [u32]) {
+    for (sum, &pixel) in projection.iter_mut().zip(line) {
+        *sum += contrast(pixel);
+    }
 }
 
 /// A projection must consist entirely of regular, separated bands. Never
 /// discard a short band as noise: it could be a clipped row or card.
+#[optimize(size)]
 fn bands(projection: &[u32], depth: usize) -> Option<Vec<Range<f64>>> {
     let threshold = 2 * depth as u32;
     let mut spans = Vec::new();
@@ -54,7 +172,7 @@ pub(super) fn detect(img: &RgbImg) -> Option<Vec<Bounds>> {
     }
     let pixels = img.px.as_chunks::<3>().0;
     let lines = pixels.chunks_exact(img.w);
-    let mut projection: Vec<u32> = lines.clone().map(|line| line.iter().copied().map(contrast).sum()).collect();
+    let mut projection: Vec<u32> = lines.clone().map(row_contrast_sum).collect();
     let rows = bands(&projection, img.w)?;
     let height = rows[0].end - rows[0].start;
     if rows.len() < 2 || rows[0].start > height || (rows[0].start + rows.last()?.end - img.h as f64).abs() > 0.03 * height {
@@ -69,9 +187,7 @@ pub(super) fn detect(img: &RgbImg) -> Option<Vec<Bounds>> {
         let bottom = row.end.ceil() as usize;
         projection.fill(0);
         for line in lines.clone().skip(top).take(bottom - top) {
-            for (sum, &pixel) in projection.iter_mut().zip(line) {
-                *sum += contrast(pixel);
-            }
+            add_row_contrast(line, &mut projection);
         }
         let cards = bands(&projection, bottom - top)?;
         if r == 0 {

@@ -82,6 +82,7 @@ pub extern "C" fn deck_output() -> *const u8 {
     OUTPUT.with(|out| out.as_ptr())
 }
 
+#[optimize(size)]
 fn progress(step: ReadStep) -> usize {
     match step {
         ReadStep::More => 0,
@@ -116,6 +117,7 @@ pub extern "C" fn deck_cancel() {
 /// # Safety
 /// See `take`.
 #[unsafe(no_mangle)]
+#[optimize(size)]
 pub unsafe extern "C" fn deck_load_cards(ptr: *mut u8, len: usize) -> usize {
     match ENGINE.with(|engine| engine.load_cards(unsafe { take(ptr, len) })) {
         Ok(()) => 0,
@@ -128,6 +130,7 @@ pub unsafe extern "C" fn deck_load_cards(ptr: *mut u8, len: usize) -> usize {
 /// # Safety
 /// See `take`.
 #[unsafe(no_mangle)]
+#[optimize(size)]
 pub unsafe extern "C" fn deck_format(ptr: *mut u8, len: usize) -> usize {
     let lines: Vec<Line> = serde_json::from_slice(&unsafe { take(ptr, len) }).expect("Line[] JSON");
     let lines: Vec<DeckLine> = lines

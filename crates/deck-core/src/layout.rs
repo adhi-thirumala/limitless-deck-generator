@@ -223,6 +223,7 @@ const CORNER_CELLS: usize = 4;
 
 /// Build the 2D summed-area table (`(gw + 1) x (gh + 1)`) of foreground cells
 /// directly from `img` without materializing the intermediate float image.
+#[optimize(size)]
 fn build_fg_sat(img: &RgbImg, gw: usize, gh: usize) -> Vec<u32> {
     if img.w == gw * 2 && img.h == gh * 2 {
         return build_fg_sat_2x(img, gw, gh);
@@ -277,6 +278,8 @@ fn build_fg_sat(img: &RgbImg, gw: usize, gh: usize) -> Vec<u32> {
 
 /// Exact integer fast path for native 2x downscale (`1280x720 -> 640x360`):
 /// triangle filter `filt = 2.0` has exact `[1, 3, 3, 1]/8` interior weights and `[3, 3, 1]/7` border weights.
+#[inline(never)]
+#[optimize(speed)]
 fn build_fg_sat_2x(img: &RgbImg, gw: usize, gh: usize) -> Vec<u32> {
     let stride = gw + 1;
     let row_vals = gw * 3;
@@ -422,6 +425,7 @@ fn build_fg_sat_2x(img: &RgbImg, gw: usize, gh: usize) -> Vec<u32> {
 /// background, and background cells on a tile's outer ring (cards have a
 /// border). Dark pixels inside a card are not charged: art can be as dark as
 /// the background.
+#[optimize(size)]
 pub fn fit(canvas: &Canvas) -> LayoutFit {
     let (gw, gh) = (CANVAS_W / GRID, CANVAS_H / GRID);
     let stride = gw + 1;

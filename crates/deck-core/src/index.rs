@@ -303,6 +303,7 @@ fn masked_range(mask: &[u8]) -> std::ops::Range<usize> {
 }
 
 impl CanonMask {
+    #[optimize(size)]
     pub fn new() -> Self {
         let mut luma_keep = vec![true; LUMA_LEN];
         for p in PROFILES {
@@ -883,6 +884,7 @@ pub struct Degrader {
 }
 
 impl Degrader {
+    #[optimize(size)]
     pub fn new(w: usize, h: usize) -> Self {
         Self {
             luma: PlaneKernel::new(CANON_W, CANON_H, w, h),
@@ -1419,6 +1421,7 @@ impl Index {
         Self::from_bytes(fs::read(path)?)
     }
 
+    #[optimize(size)]
     pub fn from_bytes(data: Vec<u8>) -> io::Result<Self> {
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
         if data.len() < 16 || &data[..8] != MAGIC {

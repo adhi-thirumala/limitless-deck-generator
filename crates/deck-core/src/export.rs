@@ -27,6 +27,7 @@ pub fn import_set_code(set: &str) -> &str {
 const SECTIONS: [(&str, &str); 3] = [("pokemon", "Pokémon"), ("trainer", "Trainer"), ("energy", "Energy")];
 
 /// Sections in Pokémon / Trainer / Energy order; lines keep image order within a section.
+#[optimize(size)]
 pub fn ptcgl_text(lines: &[DeckLine]) -> String {
     let mut out = String::new();
     for (key, title) in SECTIONS {

@@ -1,6 +1,7 @@
 //! Deterministic recognizer for Limitless ImgGen deck images.
 
 pub mod export;
+mod icc;
 pub mod imageops;
 pub mod index;
 pub mod layout;

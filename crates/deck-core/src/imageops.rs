@@ -24,6 +24,7 @@ impl RgbImg {
         Self { w, h, px: vec![0; w * h * 3] }
     }
 
+    #[optimize(size)]
     fn from_rgba8(w: usize, h: usize, rgba: &[u8]) -> Self {
         let mut px = Vec::with_capacity(w * h * 3);
         for p in rgba.as_chunks::<4>().0 {
@@ -32,6 +33,7 @@ impl RgbImg {
         Self { w, h, px }
     }
 
+    #[optimize(size)]
     fn from_luma8(w: usize, h: usize, luma: &[u8]) -> Self {
         let mut px = Vec::with_capacity(w * h * 3);
         for &y in luma {
@@ -40,6 +42,7 @@ impl RgbImg {
         Self { w, h, px }
     }
 
+    #[optimize(size)]
     fn from_luma_alpha8(w: usize, h: usize, la: &[u8]) -> Self {
         let mut px = Vec::with_capacity(w * h * 3);
         for p in la.as_chunks::<2>().0 {
@@ -89,6 +92,7 @@ impl Img {
 
     /// RGBA with color premultiplied by alpha, so resampling does not bleed
     /// the color of transparent pixels into edges.
+    #[optimize(size)]
     fn from_rgba8_premultiplied(w: usize, h: usize, rgba: &[u8]) -> Self {
         let mut px = Vec::with_capacity(w * h * 4);
         for p in rgba.as_chunks::<4>().0 {
@@ -98,6 +102,7 @@ impl Img {
         Self { w, h, c: 4, px }
     }
 
+    #[optimize(size)]
     fn from_luma_alpha8_premultiplied(w: usize, h: usize, la: &[u8]) -> Self {
         let mut px = Vec::with_capacity(w * h * 4);
         for p in la.as_chunks::<2>().0 {
@@ -148,12 +153,24 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn empty() -> Self {
+        Self { spans: Vec::new(), weights: Vec::new(), row_lo: 0, row_hi: 0, max_len: 0 }
+    }
+
     pub fn new(start: f64, len: f64, out: usize, limit: usize) -> Self {
+        let mut plan = Self::empty();
+        plan.rebuild(start, len, out, limit);
+        plan
+    }
+
+    pub fn rebuild(&mut self, start: f64, len: f64, out: usize, limit: usize) {
         let scale = len / out as f64;
         let filt = scale.max(1.0);
         let approx_taps = (2.0 * filt).ceil() as usize + 2;
-        let mut spans = Vec::with_capacity(out);
-        let mut weights = Vec::with_capacity(out * approx_taps);
+        self.spans.clear();
+        self.spans.reserve(out);
+        self.weights.clear();
+        self.weights.reserve(out * approx_taps);
         let mut row_lo = limit;
         let mut row_hi = 0usize;
         let mut max_len = 0usize;
@@ -162,7 +179,7 @@ impl Plan {
             let center = start + (i as f64 + 0.5) * scale;
             let lo = ((center - filt).floor().max(0.0) as usize).min(limit - 1);
             let hi = ((center + filt).ceil() as usize).clamp(lo + 1, limit);
-            let off = weights.len();
+            let off = self.weights.len();
             let mut sum = 0.0f32;
             let mut first = lo;
             let mut started = false;
@@ -175,38 +192,41 @@ impl Plan {
                     first = j;
                     started = true;
                 }
-                weights.push(w);
+                self.weights.push(w);
                 sum += w;
             }
             if sum > 0.0 {
-                while weights.len() > off + 1 && *weights.last().unwrap() == 0.0 {
-                    weights.pop();
+                while self.weights.len() > off + 1 && *self.weights.last().unwrap() == 0.0 {
+                    self.weights.pop();
                 }
-                for w in &mut weights[off..] {
+                for w in &mut self.weights[off..] {
                     *w /= sum;
                 }
-                let wlen = weights.len() - off;
+                let wlen = self.weights.len() - off;
                 row_lo = row_lo.min(first);
                 row_hi = row_hi.max(first + wlen);
                 max_len = max_len.max(wlen);
-                spans.push((first as u32, off as u32, wlen as u32));
+                self.spans.push((first as u32, off as u32, wlen as u32));
             } else {
-                weights.truncate(off);
+                self.weights.truncate(off);
                 let nearest = (center.floor().max(0.0) as usize).min(limit - 1);
-                weights.push(1.0);
+                self.weights.push(1.0);
                 row_lo = row_lo.min(nearest);
                 row_hi = row_hi.max(nearest + 1);
                 max_len = max_len.max(1);
-                spans.push((nearest as u32, off as u32, 1));
+                self.spans.push((nearest as u32, off as u32, 1));
             }
         }
         if out == 0 {
             row_lo = 0;
         }
-        Self { spans, weights, row_lo, row_hi, max_len }
+        self.row_lo = row_lo;
+        self.row_hi = row_hi;
+        self.max_len = max_len;
     }
 
     /// Compose two 1D plans: applying `down` then `up` as a single linear pass (`up * down`).
+    #[optimize(size)]
     pub fn compose(up: &Plan, down: &Plan) -> Self {
         let out = up.len();
         let mut spans = Vec::with_capacity(out);
@@ -262,6 +282,7 @@ impl Plan {
     }
 
     /// Composed plan for resizing `size -> mid.max(1) -> size`.
+    #[optimize(size)]
     pub fn round_trip(size: usize, mid: usize) -> Self {
         let mid = mid.max(1);
         let down = Plan::new(0.0, size as f64, mid, size);
@@ -313,6 +334,7 @@ pub fn horiz_rgb_u8(src_row: &[u8], xt: &Plan, dst_row: &mut [f32]) {
 }
 
 /// Resample a float image using precomputed 1D plans.
+#[optimize(size)]
 pub fn resample_with_plans(src: &Img, xt: &Plan, yt: &Plan) -> Img {
     let c = src.c;
     let ow = xt.len();
@@ -399,6 +421,7 @@ pub fn resample_with_plans(src: &Img, xt: &Plan, yt: &Plan) -> Img {
 }
 
 /// Resample only the RGB channels of a 4-channel float image into reusable `tmp` and `out` buffers.
+#[optimize(size)]
 pub fn resample_rgba_to_rgb_into(src: &Img, xt: &Plan, yt: &Plan, tmp: &mut [f32], out: &mut [f32]) {
     assert_eq!(src.c, 4);
     let ow = xt.len();
@@ -542,6 +565,8 @@ fn decode_png_raw(
     Ok((w as usize, h as usize, out.color_type, buf, icc))
 }
 
+#[inline(never)]
+#[optimize(size)]
 fn decode_webp_raw(bytes: &[u8], max_dim: Option<u32>) -> Result<(usize, usize, bool, Vec<u8>, Icc), DecodeError> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| DecodeError::Decode(e.to_string()))?;
     let (w, h) = decoder.dimensions();
@@ -560,16 +585,12 @@ fn decode_webp_raw(bytes: &[u8], max_dim: Option<u32>) -> Result<(usize, usize, 
 
 /// The catalog and badge templates are sRGB, but screenshots can be tagged with
 /// a wider space such as Display P3. Like browsers, ignore an unusable profile.
-fn convert_to_srgb(rgb: &mut [u8], icc: &[u8]) -> Result<(), DecodeError> {
-    let Ok(profile) = moxcms::ColorProfile::new_from_slice(icc) else { return Ok(()) };
-    let srgb = moxcms::ColorProfile::new_srgb();
-    let Ok(transform) = profile.create_in_place_transform_8bit(moxcms::Layout::Rgb, &srgb, Default::default()) else {
-        return Ok(());
-    };
-    transform.transform(rgb).map_err(|e| DecodeError::Decode(e.to_string()))
+fn convert_to_srgb(rgb: &mut [u8], icc: &[u8]) {
+    crate::icc::convert_rgb_to_srgb(rgb, icc);
 }
 
 /// Decode a PNG directly to premultiplied RGBA float pixels (used for embedded badges).
+#[optimize(size)]
 pub fn decode_png_premultiplied_rgba(bytes: &[u8]) -> Result<Img, String> {
     let (w, h, ct, buf, _) = decode_png_raw(bytes, None, true).map_err(|e| match e {
         DecodeError::Decode(s) => s,
@@ -606,7 +627,7 @@ pub fn decode_rgb_u8(bytes: &[u8], max_dim: u32) -> Result<RgbImg, DecodeError> 
         }
     };
     if let Some(icc) = icc {
-        convert_to_srgb(&mut img.px, &icc)?;
+        convert_to_srgb(&mut img.px, &icc);
     }
     Ok(img)
 }
@@ -669,7 +690,7 @@ mod tests {
             decode_rgb_u8(&png, 4096).unwrap().px
         };
         // Expected values from LittleCMS.
-        let p3 = decode(moxcms::ColorProfile::new_display_p3().encode().unwrap());
+        let p3 = decode(crate::icc::display_p3_test_icc());
         for (got, want) in p3.iter().zip([217u8, 42, 52, 0, 163, 82, 128, 128, 128]) {
             assert!(got.abs_diff(want) <= 2, "{p3:?}");
         }

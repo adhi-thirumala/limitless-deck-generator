@@ -273,50 +273,121 @@ pub struct Recognition {
     pub text: Option<String>,
 }
 
-/// Packed opaque pixels of all 20 badge templates for branchless SIMD ranking.
+/// Packed opaque pixels of all 20 badge templates for SIMD + early-exit ranking.
 struct PackedBadges {
+    /// Opaque pixel indices sorted by descending inter-badge variance so digit
+    /// pixels diverge first and lossless branch-and-bound aborts early.
     opaque_idx: Vec<u32>,
+    /// Flat pixel indices inside the tight `bbox` matching `opaque_idx`.
+    opaque_box_idx: Vec<u16>,
+    /// Tight opaque bounding box `(x0, y0, bw, bh)` within `(w, h)`.
+    bbox: (usize, usize, usize, usize),
     stride: usize,
     rgb: Vec<f32>,
     denom: f32,
 }
 
 impl PackedBadges {
-    fn from_rgba(templates: &[Img], opaque: &[bool]) -> Self {
-        let opaque_idx: Vec<u32> = opaque.iter().enumerate().filter_map(|(i, &o)| o.then_some(i as u32)).collect();
+    #[inline(never)]
+    #[optimize(size)]
+    fn pack(w: usize, h: usize, mut opaque_idx: Vec<u32>, planes: &[&[f32]], ch: usize) -> Self {
+        let n_templates = planes.len();
+        // Order pixels by descending RGB variance across the 20 templates so
+        // non-matching quantities exceed the runner-up cutoff in the first block.
+        let inv_n = 1.0f32 / n_templates as f32;
+        let mut scored: Vec<(f32, u32)> = opaque_idx
+            .drain(..)
+            .map(|idx| {
+                let off = idx as usize * ch;
+                let (mut mr, mut mg, mut mb) = (0.0f32, 0.0f32, 0.0f32);
+                for px in planes {
+                    mr += px[off];
+                    mg += px[off + 1];
+                    mb += px[off + 2];
+                }
+                mr *= inv_n;
+                mg *= inv_n;
+                mb *= inv_n;
+                let mut var = 0.0f32;
+                for px in planes {
+                    let dr = px[off] - mr;
+                    let dg = px[off + 1] - mg;
+                    let db = px[off + 2] - mb;
+                    var += dr * dr + dg * dg + db * db;
+                }
+                (var, idx)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let opaque_idx: Vec<u32> = scored.into_iter().map(|(_, idx)| idx).collect();
+
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
+        for &idx in &opaque_idx {
+            let x = idx as usize % w;
+            let y = idx as usize / w;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let bbox = if opaque_idx.is_empty() {
+            (0, 0, 0, 0)
+        } else {
+            (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+        };
+        let opaque_box_idx: Vec<u16> = opaque_idx
+            .iter()
+            .map(|&idx| ((idx as usize / w - bbox.1) * bbox.2 + (idx as usize % w - bbox.0)) as u16)
+            .collect();
+
         let vals = opaque_idx.len() * 3;
         let stride = vals.next_multiple_of(4);
-        let mut rgb = vec![0.0f32; templates.len() * stride];
-        for (q, t) in templates.iter().enumerate() {
+        let mut rgb = vec![0.0f32; n_templates * stride];
+        for (q, px) in planes.iter().enumerate() {
             let dst = &mut rgb[q * stride..q * stride + vals];
             for (k, &idx) in opaque_idx.iter().enumerate() {
-                let s = idx as usize * 4;
-                dst[k * 3] = t.px[s];
-                dst[k * 3 + 1] = t.px[s + 1];
-                dst[k * 3 + 2] = t.px[s + 2];
+                let s = idx as usize * ch;
+                dst[k * 3] = px[s];
+                dst[k * 3 + 1] = px[s + 1];
+                dst[k * 3 + 2] = px[s + 2];
             }
         }
-        Self { opaque_idx, stride, rgb, denom: vals as f32 }
+        Self { opaque_idx, opaque_box_idx, bbox, stride, rgb, denom: vals as f32 }
     }
 
-    /// Top two `(quantity, rms)` matches (best, runner_up).
-    fn top2(&self, observed: &Img) -> ((u32, f32), (u32, f32)) {
-        // Largest badge is 39x45; gather opaque observed pixels once for contiguous 4-wide SIMD.
-        let mut obs_buf = [0.0f32; 39 * 45 * 3 + 3];
-        let obs = &mut obs_buf[..self.stride];
-        for (k, &idx) in self.opaque_idx.iter().enumerate() {
-            let s = idx as usize * 3;
-            obs[k * 3] = observed.px[s];
-            obs[k * 3 + 1] = observed.px[s + 1];
-            obs[k * 3 + 2] = observed.px[s + 2];
+    #[optimize(size)]
+    fn from_rgba(w: usize, h: usize, templates: &[Img], opaque: &[bool]) -> Self {
+        let opaque_idx: Vec<u32> = opaque.iter().enumerate().filter_map(|(i, &o)| o.then_some(i as u32)).collect();
+        let planes: Vec<&[f32]> = templates.iter().map(|t| t.px.as_slice()).collect();
+        Self::pack(w, h, opaque_idx, &planes, 4)
+    }
+
+    /// Squared L2 distance over `obs` and `tmpl` (length divisible by 4), aborting
+    /// as soon as the partial sum reaches or exceeds `cutoff`.
+    #[inline]
+    fn ssd_bounded(obs: &[f32], tmpl: &[f32], cutoff: f32) -> f32 {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            return Self::ssd_bounded_simd128(obs, tmpl, cutoff);
         }
-        let obs_chunks = obs.as_chunks::<4>().0;
-        let mut best = (0u32, f32::INFINITY);
-        let mut second = (0u32, f32::INFINITY);
-        for q in 0..BADGES.len() {
-            let tmpl = &self.rgb[q * self.stride..(q + 1) * self.stride];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return unsafe { Self::ssd_bounded_avx2(obs, tmpl, cutoff) };
+            }
+        }
+        #[allow(unreachable_code)]
+        Self::ssd_bounded_scalar(obs, tmpl, cutoff)
+    }
+
+    #[inline]
+    fn ssd_bounded_scalar(obs: &[f32], tmpl: &[f32], cutoff: f32) -> f32 {
+        let mut total = 0.0f32;
+        let obs_blocks = obs.chunks(64);
+        let tmpl_blocks = tmpl.chunks(64);
+        for (ob, tb) in obs_blocks.zip(tmpl_blocks) {
             let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for (a, b) in obs_chunks.iter().zip(tmpl.as_chunks::<4>().0) {
+            for (a, b) in ob.as_chunks::<4>().0.iter().zip(tb.as_chunks::<4>().0) {
                 let d0 = a[0] - b[0];
                 let d1 = a[1] - b[1];
                 let d2 = a[2] - b[2];
@@ -326,14 +397,163 @@ impl PackedBadges {
                 s2 += d2 * d2;
                 s3 += d3 * d3;
             }
-            let sum = (s0 + s1) + (s2 + s3);
-            if sum < best.1 {
-                second = best;
-                best = (q as u32 + 1, sum);
-            } else if sum < second.1 {
-                second = (q as u32 + 1, sum);
+            total += (s0 + s1) + (s2 + s3);
+            if total >= cutoff {
+                return total;
             }
         }
+        total
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn ssd_bounded_simd128(obs: &[f32], tmpl: &[f32], cutoff: f32) -> f32 {
+        use std::arch::wasm32::*;
+        let n = obs.len();
+        let op = obs.as_ptr();
+        let tp = tmpl.as_ptr();
+        let mut i = 0usize;
+        let mut total = 0.0f32;
+        while i < n {
+            let end = (i + 64).min(n);
+            let mut acc0 = f32x4_splat(0.0);
+            let mut acc1 = f32x4_splat(0.0);
+            while i + 8 <= end {
+                let a0 = unsafe { v128_load(op.add(i).cast()) };
+                let b0 = unsafe { v128_load(tp.add(i).cast()) };
+                let d0 = f32x4_sub(a0, b0);
+                acc0 = f32x4_add(acc0, f32x4_mul(d0, d0));
+
+                let a1 = unsafe { v128_load(op.add(i + 4).cast()) };
+                let b1 = unsafe { v128_load(tp.add(i + 4).cast()) };
+                let d1 = f32x4_sub(a1, b1);
+                acc1 = f32x4_add(acc1, f32x4_mul(d1, d1));
+                i += 8;
+            }
+            if i + 4 <= end {
+                let a0 = unsafe { v128_load(op.add(i).cast()) };
+                let b0 = unsafe { v128_load(tp.add(i).cast()) };
+                let d0 = f32x4_sub(a0, b0);
+                acc0 = f32x4_add(acc0, f32x4_mul(d0, d0));
+                i += 4;
+            }
+            let sum4 = f32x4_add(acc0, acc1);
+            total += (f32x4_extract_lane::<0>(sum4) + f32x4_extract_lane::<1>(sum4))
+                + (f32x4_extract_lane::<2>(sum4) + f32x4_extract_lane::<3>(sum4));
+            if total >= cutoff {
+                return total;
+            }
+        }
+        total
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn ssd_bounded_avx2(obs: &[f32], tmpl: &[f32], cutoff: f32) -> f32 {
+        use std::arch::x86_64::*;
+        let n = obs.len();
+        let op = obs.as_ptr();
+        let tp = tmpl.as_ptr();
+        let mut i = 0usize;
+        let mut total = 0.0f32;
+        while i < n {
+            let end = (i + 64).min(n);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            while i + 16 <= end {
+                let a0 = unsafe { _mm256_loadu_ps(op.add(i)) };
+                let b0 = unsafe { _mm256_loadu_ps(tp.add(i)) };
+                let d0 = _mm256_sub_ps(a0, b0);
+                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(d0, d0));
+
+                let a1 = unsafe { _mm256_loadu_ps(op.add(i + 8)) };
+                let b1 = unsafe { _mm256_loadu_ps(tp.add(i + 8)) };
+                let d1 = _mm256_sub_ps(a1, b1);
+                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(d1, d1));
+                i += 16;
+            }
+            while i + 8 <= end {
+                let a0 = unsafe { _mm256_loadu_ps(op.add(i)) };
+                let b0 = unsafe { _mm256_loadu_ps(tp.add(i)) };
+                let d0 = _mm256_sub_ps(a0, b0);
+                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(d0, d0));
+                i += 8;
+            }
+            let sum8 = _mm256_add_ps(acc0, acc1);
+            let hi = _mm256_extractf128_ps::<1>(sum8);
+            let lo = _mm256_castps256_ps128(sum8);
+            let sum4 = _mm_add_ps(lo, hi);
+            let shuf = _mm_movehdup_ps(sum4);
+            let sums = _mm_add_ps(sum4, shuf);
+            let shuf2 = _mm_movehl_ps(shuf, sums);
+            total += _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+            while i < end {
+                let d = unsafe { *op.add(i) - *tp.add(i) };
+                total += d * d;
+                i += 1;
+            }
+            if total >= cutoff {
+                return total;
+            }
+        }
+        total
+    }
+
+    /// Update running global `(best, second)` squared-error sums across shifts
+    /// using lossless early-exit. When `need_local_best` is true, returns the
+    /// exact minimum squared error at this shift (for axis shift selection).
+    pub(crate) fn score_packed(
+        &self,
+        obs: &[f32],
+        best: &mut (u32, f32),
+        second: &mut (u32, f32),
+        need_local_best: bool,
+    ) -> f32 {
+        let mut local_best = f32::INFINITY;
+        // Evaluate the current best quantity first so `local_best` tightens
+        // immediately on subsequent shifts and aborts the remaining 19 early.
+        let hint = if best.0 > 0 { (best.0 - 1) as usize } else { 0 };
+        let mut eval = |q: usize| {
+            let cutoff = if need_local_best { second.1.max(local_best) } else { second.1 };
+            let tmpl = &self.rgb[q * self.stride..(q + 1) * self.stride];
+            let sum = Self::ssd_bounded(obs, tmpl, cutoff);
+            if sum < local_best {
+                local_best = sum;
+            }
+            if sum < second.1 {
+                let qty = q as u32 + 1;
+                if sum < best.1 {
+                    if qty != best.0 {
+                        *second = *best;
+                    }
+                    *best = (qty, sum);
+                } else if qty != best.0 {
+                    *second = (qty, sum);
+                }
+            }
+        };
+        eval(hint);
+        for q in 0..BADGES.len() {
+            if q != hint {
+                eval(q);
+            }
+        }
+        local_best
+    }
+
+    /// Top two `(quantity, rms)` matches (best, runner_up).
+    fn top2(&self, observed: &Img) -> ((u32, f32), (u32, f32)) {
+        // Largest badge is 39x45; gather opaque observed pixels once for contiguous SIMD.
+        let mut obs_buf = [0.0f32; 39 * 45 * 3 + 3];
+        let obs = &mut obs_buf[..self.stride];
+        for (k, &idx) in self.opaque_idx.iter().enumerate() {
+            let s = idx as usize * 3;
+            obs[k * 3] = observed.px[s];
+            obs[k * 3 + 1] = observed.px[s + 1];
+            obs[k * 3 + 2] = observed.px[s + 2];
+        }
+        let mut best = (0u32, f32::INFINITY);
+        let mut second = (0u32, f32::INFINITY);
+        self.score_packed(obs, &mut best, &mut second, false);
         ((best.0, (best.1 / self.denom).sqrt()), (second.0, (second.1 / self.denom).sqrt()))
     }
 }
@@ -348,7 +568,8 @@ struct BadgeSet {
     packed: PackedBadges,
 }
 
-static LARGE_BADGES: LazyLock<BadgeSet> = LazyLock::new(|| {
+#[optimize(size)]
+fn init_large_badges() -> BadgeSet {
     let templates: Vec<Img> = BADGES
         .iter()
         .map(|bytes| imageops::decode_png_premultiplied_rgba(bytes).expect("embedded badge"))
@@ -356,25 +577,30 @@ static LARGE_BADGES: LazyLock<BadgeSet> = LazyLock::new(|| {
     let (w, h) = (39, 45);
     debug_assert!(templates.iter().all(|t| (t.w, t.h) == (w, h)));
     let opaque: Vec<bool> = (0..w * h).map(|i| templates.iter().all(|t| t.px[i * 4 + 3] >= 254.0)).collect();
-    let packed = PackedBadges::from_rgba(&templates, &opaque);
+    let packed = PackedBadges::from_rgba(w, h, &templates, &opaque);
     BadgeSet { w, h, templates, opaque, packed }
-});
+}
 
-static SMALL_BADGES: LazyLock<BadgeSet> = LazyLock::new(|| {
+#[optimize(size)]
+fn init_small_badges() -> BadgeSet {
     let large = &*LARGE_BADGES;
     let (w, h) = (33, 38);
     let xt = Plan::new(0.0, large.w as f64, w, large.w);
     let yt = Plan::new(0.0, large.h as f64, h, large.h);
     let templates: Vec<Img> = large.templates.iter().map(|t| imageops::resample_with_plans(t, &xt, &yt)).collect();
     let opaque: Vec<bool> = (0..w * h).map(|i| templates.iter().all(|t| t.px[i * 4 + 3] >= 254.0)).collect();
-    let packed = PackedBadges::from_rgba(&templates, &opaque);
+    let packed = PackedBadges::from_rgba(w, h, &templates, &opaque);
     BadgeSet { w, h, templates, opaque, packed }
-});
+}
+
+static LARGE_BADGES: LazyLock<BadgeSet> = LazyLock::new(init_large_badges);
+static SMALL_BADGES: LazyLock<BadgeSet> = LazyLock::new(init_small_badges);
 
 impl BadgeSet {
     /// Templates as they look after the input was scaled to `lw` x `lh`: blurred
     /// down to that resolution and back. Opaque pixels near the badge edge
     /// now mix with the card below, so the opaque mask is eroded by radius `r`.
+    #[optimize(size)]
     fn degraded(&self, lw: usize, lh: usize, r: isize) -> PackedBadges {
         let (w, h) = (self.w as isize, self.h as isize);
         let opaque_idx: Vec<u32> = (0..self.w * self.h)
@@ -393,20 +619,14 @@ impl BadgeSet {
         let py = Plan::round_trip(self.h, lh);
         let mut tmp = vec![0.0f32; self.h * self.w * 3];
         let mut out = vec![0.0f32; self.h * self.w * 3];
-        let vals = opaque_idx.len() * 3;
-        let stride = vals.next_multiple_of(4);
-        let mut rgb = vec![0.0f32; self.templates.len() * stride];
+        let plane = self.w * self.h * 3;
+        let mut degraded_rgb = vec![0.0f32; self.templates.len() * plane];
         for (q, t) in self.templates.iter().enumerate() {
             imageops::resample_rgba_to_rgb_into(t, &px, &py, &mut tmp, &mut out);
-            let dst = &mut rgb[q * stride..q * stride + vals];
-            for (k, &idx) in opaque_idx.iter().enumerate() {
-                let s = idx as usize * 3;
-                dst[k * 3] = out[s];
-                dst[k * 3 + 1] = out[s + 1];
-                dst[k * 3 + 2] = out[s + 2];
-            }
+            degraded_rgb[q * plane..(q + 1) * plane].copy_from_slice(&out);
         }
-        PackedBadges { opaque_idx, stride, rgb, denom: vals as f32 }
+        let planes: Vec<&[f32]> = degraded_rgb.chunks_exact(plane).collect();
+        PackedBadges::pack(self.w, self.h, opaque_idx, &planes, 3)
     }
 }
 
@@ -499,6 +719,7 @@ impl DeckReader {
     }
 
     /// Resume a checked layout after `NeedsCards`.
+    #[optimize(size)]
     pub fn load_cards(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
         if self.recognizer.is_some() || !matches!(self.job, Job::Sample(..)) {
             return Err(std::io::Error::other("card data was not requested"));
@@ -1132,7 +1353,7 @@ mod simd_scan {
         }
 
         #[target_feature(enable = "avx2")]
-        #[inline]
+        #[inline(always)]
         unsafe fn sad4_avx2_240(vp: *const u8, q0: *const u8, q1: *const u8, q2: *const u8, q3: *const u8) -> __m128i {
             unsafe {
                 let vv0 = _mm256_loadu_si256(vp as *const __m256i);
@@ -1172,7 +1393,7 @@ mod simd_scan {
         }
 
         #[target_feature(enable = "avx2")]
-        #[inline]
+        #[inline(always)]
         unsafe fn sad1_avx2_240(vp: *const u8, q0: *const u8) -> u32 {
             unsafe {
                 let mut a0 = _mm256_setzero_si256();
@@ -1577,6 +1798,7 @@ impl Recognizer {
         if profile.badge().w == 39 { &LARGE_BADGES } else { &SMALL_BADGES }
     }
 
+    #[optimize(size)]
     fn prepare(&mut self, canvas: &Canvas, layout: &Layout, scan: Scan) -> Candidates {
         let degraded_badges = if let Layout::Export(fit) = layout && canvas.sx < 0.95 {
             let base_badges = Self::badges(fit.profile);

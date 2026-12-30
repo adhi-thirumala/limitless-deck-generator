@@ -22,3 +22,14 @@ strip = true
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+trim-paths = "object"
+
+# Cold decoder and JSON crates stay compact without affecting hot JPEG/SIMD loops.
+[profile.wasm.package.image-webp]
+opt-level = "s"
+[profile.wasm.package.serde_json]
+opt-level = "s"
+[profile.wasm.package.serde]
+opt-level = "s"
+[profile.wasm.package.serde_core]
+opt-level = "s"
