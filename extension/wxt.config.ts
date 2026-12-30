@@ -36,6 +36,16 @@ export default defineConfig({
   zip: {
     // Firefox reviewers need the Rust source of deck.wasm, which is outside this folder.
     sourcesRoot: "..",
-    includeSources: ["Cargo.*", "README.md", "crates/**", "extension/**"],
+    includeSources: [
+      "Cargo.*",
+      "LICENSE",
+      "README.md",
+      "crates/**",
+      "extension/**",
+      "install.ts",
+      "tools/pyproject.toml",
+      "tools/uv.lock",
+      "tools/src/**/*.py",
+    ],
   },
 });

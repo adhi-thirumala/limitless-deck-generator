@@ -62,22 +62,35 @@ clipboard. A card the recognizer cannot tell apart from another one is asked
 about instead of guessed. Everything runs in the browser, and nothing is
 downloaded or checked before the click.
 
+Run this from the repository root or `extension/` with Bun and Rust installed:
+
 ```sh
-cd extension
-bun install
-bun run wasm           # recognizer -> public/deck.wasm (needs the wasm32-unknown-unknown Rust target)
-bun run cards          # English card data -> public/cards.bin (needs the catalog from step 1)
-bun run build:chrome   # or build:edge, build:firefox, build:safari -> .output/
-bun run zip:chrome     # store package; same four browsers
+bun run install
 ```
+
+The script installs dependencies, builds `deck.wasm` and `cards.bin`, and writes
+unpacked extensions and ZIPs for Chrome, Edge, Firefox, and Safari to
+`extension/.output/`, plus the `-sources.zip` that Firefox Add-ons asks for with
+an upload. It uses `rustup` to add `wasm32-unknown-unknown` if available.
+Without `rustup`, install that Rust target first. If `data/catalog/cards.jsonl`
+is missing, the script uses `uv` to download the English catalog and card images.
+
+Run the same command again to rebuild only changed or missing artifacts. For
+example, deleting the Chrome ZIP rebuilds only Chrome. Use `bun run install --force`
+to rebuild everything after a toolchain change.
+
+For a single browser, run `bun run build:chrome` or `bun run zip:chrome` in
+`extension/` after the first build. Replace `chrome` with `edge`, `firefox`, or
+`safari` as needed.
 
 To try it, open `chrome://extensions`, turn on developer mode and load
 `extension/.output/chrome-mv3`. In Firefox, open `about:debugging`, choose
 "This Firefox" and load `extension/.output/firefox-mv2/manifest.json`. Safari
-needs a Mac: `xcrun safari-web-extension-packager .output/safari-mv2`.
+needs a Mac: `xcrun safari-web-extension-packager extension/.output/safari-mv2`
+from the repository root.
 
-When a new set releases, rebuild the catalog, run `bun run cards` and publish a
-new version.
+When a new set releases, refresh the catalog with step 1, run `bun run install`
+from the repository root, and publish a new version.
 
 ## Evaluation
 
