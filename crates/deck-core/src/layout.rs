@@ -165,6 +165,18 @@ pub struct LayoutFit {
     pub empty_tiles: usize,
 }
 
+impl LayoutFit {
+    /// Whether tiles measured in source pixels lie where this layout puts them.
+    fn agrees(&self, canvas: &Canvas, tiles: &[Bounds]) -> bool {
+        self.tiles == tiles.len()
+            && tiles.iter().enumerate().all(|(i, tile)| {
+                let (x, y) = self.profile.tile_origin(i);
+                let tolerance = 0.03 * tile.w;
+                (x as f64 * canvas.sx - tile.x).abs() <= tolerance && (y as f64 * canvas.sy - tile.y).abs() <= tolerance
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Bounds {
     pub x: f64,
@@ -180,14 +192,15 @@ pub(crate) enum Layout {
 
 impl Layout {
     pub fn detect(img: &RgbImg, max_mismatch: f64) -> Option<Self> {
-        let export = Canvas::new(img).map(|canvas| fit(&canvas));
-        // Never reinterpret a close, ambiguous or truncated export as a shorter deck.
-        if export.as_ref().is_none_or(|f| f.mismatch > max_mismatch)
-            && let Some(tiles) = grid::detect(img)
+        let export = Canvas::new(img).map(|canvas| (fit(&canvas), canvas));
+        // A newer 16:9 layout is close enough to pass as an export with shifted
+        // tiles. A complete measured grid wins over an export it disagrees with.
+        if let Some(tiles) = grid::detect(img)
+            && export.as_ref().is_none_or(|(fit, canvas)| fit.mismatch > max_mismatch || !fit.agrees(canvas, &tiles))
         {
             return Some(Self::Grid(tiles));
         }
-        export.map(Self::Export)
+        export.map(|(fit, _)| Self::Export(fit))
     }
 
     pub fn len(&self) -> usize {
@@ -535,6 +548,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn measured_grid_wins_over_a_shifted_export() {
+        let newer = Profile { name: "", cols: 8, tile_w: 142, tile_h: 199, x0: 58, step_x: 146, rows_y: &[159, 362], min_tiles: 9, max_tiles: 16, truncated: false };
+        let img = render(&newer, 16);
+        let max_mismatch = Thresholds::default().layout_max_mismatch;
+        assert!(fit(&Canvas::new(&img).unwrap()).mismatch <= max_mismatch);
+        let Some(Layout::Grid(tiles)) = Layout::detect(&img, max_mismatch) else { panic!("expected a grid") };
+        assert_eq!(tiles.len(), 16);
+        assert!((tiles[15].x - 1080.0).abs() < 0.5 && (tiles[15].y - 362.0).abs() < 0.5);
+
+        let export = render(&PROFILES[1], 16);
+        assert!(matches!(Layout::detect(&export, max_mismatch), Some(Layout::Export(fit)) if fit.tiles == 16));
     }
 
     #[test]

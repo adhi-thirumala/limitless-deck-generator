@@ -16,6 +16,7 @@ use std::fs;
 use std::io;
 #[cfg(feature = "build-index")]
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
 
 #[cfg(feature = "build-index")]
@@ -33,7 +34,7 @@ use crate::imageops::{Img, Plan};
 use crate::imageops::resize;
 #[cfg(feature = "build-index")]
 use crate::layout::BACKGROUND;
-use crate::layout::PROFILES;
+use crate::layout::{Bounds, PROFILES};
 
 pub const CANON_W: usize = 68;
 pub const CANON_H: usize = 96;
@@ -799,6 +800,49 @@ pub(crate) fn describe_row_pair(
         let sb = (b00 + b01 + b10 + b11) * 0.25;
         cb_row[bx] = quantize(-0.168_736 * sr - 0.331_264 * sg + 0.5 * sb + 128.0);
         cr_row[bx] = quantize(0.5 * sr - 0.418_688 * sg - 0.081_312 * sb + 128.0);
+    }
+}
+
+/// Chroma cells (2x2 luma pixels) that the image still shows of a clipped tile.
+pub(crate) struct Visible {
+    cols: Range<usize>,
+    rows: Range<usize>,
+}
+
+impl Visible {
+    /// `None` when the image, `width` x `height` in tile units, shows the whole tile.
+    pub fn new(tile: Bounds, width: f64, height: f64) -> Option<Self> {
+        let axis = |start: f64, len: f64, limit: f64, cells: usize| {
+            let cell = len / cells as f64;
+            (-start / cell).ceil().max(0.0) as usize..(((limit - start) / cell) as usize).min(cells)
+        };
+        let cols = axis(tile.x, tile.w, width, CHROMA_W);
+        let rows = axis(tile.y, tile.h, height, CHROMA_H);
+        (cols.len() < CHROMA_W || rows.len() < CHROMA_H).then_some(Self { cols, rows })
+    }
+
+    /// Repeat the visible edge over the hidden cells. Doing this to both the
+    /// photo and a reference compares only what the photo shows.
+    #[optimize(size)]
+    pub fn extend(&self, desc: &mut [u8]) {
+        let (luma, chroma) = desc.split_at_mut(LUMA_LEN);
+        let (cb, cr) = chroma.split_at_mut(CHROMA_LEN);
+        for (plane, scale) in [(luma, 2), (cb, 1), (cr, 1)] {
+            let width = CHROMA_W * scale;
+            let (left, right) = (self.cols.start * scale, self.cols.end * scale);
+            for row in plane.chunks_exact_mut(width) {
+                let (first, last) = (row[left], row[right - 1]);
+                row[..left].fill(first);
+                row[right..].fill(last);
+            }
+            let (top, bottom) = (self.rows.start * scale * width, self.rows.end * scale * width);
+            for y in (0..top).step_by(width) {
+                plane.copy_within(top..top + width, y);
+            }
+            for y in (bottom..plane.len()).step_by(width) {
+                plane.copy_within(bottom - width..bottom, y);
+            }
+        }
     }
 }
 
@@ -1714,6 +1758,31 @@ mod tests {
                 assert!(lb - max_round_err <= exact + 1e-4, "lb={lb} err={max_round_err} exact={exact}");
             }
         }
+    }
+
+    #[test]
+    fn hidden_cells_do_not_affect_the_score() {
+        // A tile cut 5% on the left and 6% at the bottom, over noise.
+        let tile = Bounds { x: -5.0, y: 200.0, w: 100.0, h: 140.0 };
+        let visible = Visible::new(tile, 800.0, 332.0).unwrap();
+        let noise = |seed: u32| (0..DESC_LEN as u32).map(|i| (i.wrapping_mul(seed) >> 13) as u8).collect::<Vec<_>>();
+        let (mut reference, mut photo) = (noise(0x9e37_79b9), noise(0x85eb_ca6b));
+        for y in 0..90 {
+            photo[y * CANON_W + 4..(y + 1) * CANON_W].copy_from_slice(&reference[y * CANON_W + 4..(y + 1) * CANON_W]);
+        }
+        for plane in [LUMA_LEN, LUMA_LEN + CHROMA_LEN] {
+            for y in 0..45 {
+                let row = plane + y * CHROMA_W;
+                photo[row + 2..row + CHROMA_W].copy_from_slice(&reference[row + 2..row + CHROMA_W]);
+            }
+        }
+        assert!(CanonMask::new().distance(&photo, &reference) > 5.0);
+        visible.extend(&mut photo);
+        visible.extend(&mut reference);
+        assert_eq!(photo, reference);
+
+        assert!(Visible::new(tile, 800.0, 340.0).is_some());
+        assert!(Visible::new(Bounds { x: 0.0, ..tile }, 800.0, 340.0).is_none());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::export::{self, DeckLine};
 use crate::imageops::{self, DecodeError, Img, Plan, RgbImg};
-use crate::index::{CANON_H, CANON_W, DESC_LEN, Degrader, Index};
+use crate::index::{CANON_H, CANON_W, DESC_LEN, Degrader, Index, Visible};
 use crate::layout::{self, Canvas, Layout, Profile};
 
 mod grid_badge;
@@ -134,12 +134,13 @@ pub struct Tile {
 }
 
 /// Tile rectangle normalized to a 1280x720 coordinate space, regardless of aspect ratio.
+/// Tiles clipped by the image edge extend past it, so positions can be negative.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Rect {
-    pub x: usize,
-    pub y: usize,
-    pub w: usize,
-    pub h: usize,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,6 +275,7 @@ pub struct Recognition {
 }
 
 /// Packed opaque pixels of all 20 badge templates for SIMD + early-exit ranking.
+#[derive(Clone)]
 struct PackedBadges {
     /// Opaque pixel indices sorted by descending inter-badge variance so digit
     /// pixels diverge first and lossless branch-and-bound aborts early.
@@ -689,10 +691,10 @@ impl PreparedDeck {
             Layout::Grid(_) => (layout::CANVAS_W as f64 / self.img.w as f64, layout::CANVAS_H as f64 / self.img.h as f64),
         };
         Rect {
-            x: (b.x * sx).round() as usize,
-            y: (b.y * sy).round() as usize,
-            w: (b.w * sx).round() as usize,
-            h: (b.h * sy).round() as usize,
+            x: (b.x * sx).round() as i32,
+            y: (b.y * sy).round() as i32,
+            w: (b.w * sx).round() as i32,
+            h: (b.h * sy).round() as i32,
         }
     }
 }
@@ -798,7 +800,16 @@ impl DeckReader {
 
 fn query(canvas: &Canvas, layout: &Layout, i: usize) -> Vec<u8> {
     let b = layout.bounds(i);
-    canvas.sample_desc(b.x, b.y, b.w, b.h)
+    let mut desc = canvas.sample_desc(b.x, b.y, b.w, b.h);
+    if let Some(visible) = visible(canvas, layout, i) {
+        visible.extend(&mut desc);
+    }
+    desc
+}
+
+fn visible(canvas: &Canvas, layout: &Layout, i: usize) -> Option<Visible> {
+    let (w, h) = (canvas.img.w as f64, canvas.img.h as f64);
+    Visible::new(layout.bounds(i), w / canvas.sx, h / canvas.sy)
 }
 
 /// Fixed-capacity running top-`SHORTLIST` smallest `(distance, ref_idx)` pairs.
@@ -1867,7 +1878,9 @@ impl Recognizer {
         let t = &self.thresholds;
         let max_rms = if degrade { t.card_max_rms_low_res } else { t.card_max_rms };
         let min_ratio = t.card_min_ratio;
-        let lb_slack = candidates.lb_slack;
+        // The pooled bound still includes the hidden part of a clipped tile.
+        let visible = visible(canvas, layout, i);
+        let lb_slack = if visible.is_some() { f32::INFINITY } else { candidates.lb_slack };
 
         // Order shortlisted candidates by pooled L2 lower bound so exact
         // verification sees the closest matches first and stops once no
@@ -1883,6 +1896,7 @@ impl Recognizer {
         ranked_short.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut scratch = [0u8; DESC_LEN];
+        let mut clipped = [0u8; DESC_LEN];
         let mut best: Option<(f32, usize)> = None;
         let mut competitor: Option<(f32, usize)> = None;
         for &(lb, r) in ranked_short.iter() {
@@ -1905,21 +1919,27 @@ impl Recognizer {
                 }
             }
             let desc = self.descriptors[&r].get_or_init(|| idx.desc(r));
-            let rms = if let Some(degrader) = &candidates.degrader {
+            let mut target: &[u8] = if let Some(degrader) = &candidates.degrader {
                 if let Some(slot) = candidates.shared_degraded.get(&r) {
                     let deg = slot.get_or_init(|| {
                         let mut buf = Box::new([0u8; DESC_LEN]);
                         degrader.degrade_into(desc, &mut buf);
                         buf
                     });
-                    idx.mask.distance(query, &deg[..])
+                    &deg[..]
                 } else {
                     degrader.degrade_into(desc, &mut scratch);
-                    idx.mask.distance(query, &scratch)
+                    &scratch
                 }
             } else {
-                idx.mask.distance(query, desc)
+                desc
             };
+            if let Some(visible) = &visible {
+                clipped.copy_from_slice(target);
+                visible.extend(&mut clipped);
+                target = &clipped;
+            }
+            let rms = idx.mask.distance(query, target);
             match best {
                 None => best = Some((rms, r)),
                 Some((best_rms, best_r)) => {

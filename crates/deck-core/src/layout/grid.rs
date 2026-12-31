@@ -128,10 +128,19 @@ fn add_row_contrast(line: &[[u8; 3]], projection: &mut [u32]) {
     }
 }
 
+/// Largest part of an outer row or column that a hand crop may cut off. Badge
+/// digits start further in, so they stay whole.
+const MAX_CLIP: f64 = 0.1;
+/// Largest difference between opposite margins, relative to a card. Full-size
+/// images have margins above 0.28, so cropping whole rows off one stands out.
+const MAX_SKEW: f64 = 0.15;
+
 /// A projection must consist entirely of regular, separated bands. Never
 /// discard a short band as noise: it could be a clipped row or card.
+/// Slightly clipped outer bands extend past the image to their full size,
+/// taken from a whole band unless already known.
 #[optimize(size)]
-fn bands(projection: &[u32], depth: usize) -> Option<Vec<Range<f64>>> {
+fn bands(projection: &[u32], depth: usize, size: Option<f64>) -> Option<Vec<Range<f64>>> {
     let threshold = 2 * depth as u32;
     let mut spans = Vec::new();
     let mut end = 0;
@@ -141,7 +150,7 @@ fn bands(projection: &[u32], depth: usize) -> Option<Vec<Range<f64>>> {
         if run[0] < threshold {
             continue;
         }
-        if start == 0 || end == projection.len() || run.len() < CANON_W / 2 {
+        if run.len() < CANON_W / 2 {
             return None;
         }
         // The outer two pixels can be partially covered after resizing.
@@ -150,13 +159,32 @@ fn bands(projection: &[u32], depth: usize) -> Option<Vec<Range<f64>>> {
         let n = run.len();
         let left = inset(run[0], run[1], run[2]);
         let right = inset(run[n - 1], run[n - 2], run[n - 3]);
-        spans.push(start as f64 + left..end as f64 - right);
+        // The image edge hides where a clipped band really starts or ends.
+        let from = if start == 0 { f64::NEG_INFINITY } else { start as f64 + left };
+        let to = if end == projection.len() { f64::INFINITY } else { end as f64 - right };
+        spans.push(from..to);
+    }
+
+    let size = size.or_else(|| spans.iter().map(|s| s.end - s.start).find(|s| s.is_finite()))?;
+    let tolerance = (0.01 * size).max(1.5);
+    let clip = -tolerance..=MAX_CLIP * size;
+    let first = spans.first_mut()?;
+    if first.start.is_infinite() {
+        first.start = first.end - size;
+        if !clip.contains(&-first.start) {
+            return None;
+        }
+    }
+    let last = spans.last_mut()?;
+    if last.end.is_infinite() {
+        last.end = last.start + size;
+        if !clip.contains(&(last.end - projection.len() as f64)) {
+            return None;
+        }
     }
 
     let first = spans.first()?;
-    let size = first.end - first.start;
     let pitch = (spans.last()?.start - first.start) / (spans.len() - 1).max(1) as f64;
-    let tolerance = (0.01 * size).max(1.5);
     if pitch > 1.1 * size || spans.iter().enumerate().any(|(i, span)| {
         (span.end - span.start - size).abs() > tolerance
             || (span.start - first.start - pitch * i as f64).abs() > tolerance
@@ -173,14 +201,16 @@ pub(super) fn detect(img: &RgbImg) -> Option<Vec<Bounds>> {
     let pixels = img.px.as_chunks::<3>().0;
     let lines = pixels.chunks_exact(img.w);
     let mut projection: Vec<u32> = lines.clone().map(row_contrast_sum).collect();
-    let rows = bands(&projection, img.w)?;
+    let rows = bands(&projection, img.w, None)?;
     let height = rows[0].end - rows[0].start;
-    if rows.len() < 2 || rows[0].start > height || (rows[0].start + rows.last()?.end - img.h as f64).abs() > 0.03 * height {
+    if rows.len() < 2 || (rows[0].start + rows.last()?.end - img.h as f64).abs() > MAX_SKEW * height {
         return None;
     }
 
     let mut tiles: Vec<Bounds> = Vec::new();
     let mut cols = 0;
+    // Left plus right edge of the first row: twice the center of the grid.
+    let mut middle = 0.0;
     projection.resize(img.w, 0);
     for (r, row) in rows.iter().enumerate() {
         let top = row.start.floor() as usize;
@@ -189,19 +219,23 @@ pub(super) fn detect(img: &RgbImg) -> Option<Vec<Bounds>> {
         for line in lines.clone().skip(top).take(bottom - top) {
             add_row_contrast(line, &mut projection);
         }
-        let cards = bands(&projection, bottom - top)?;
+        let cards = bands(&projection, bottom - top, tiles.first().map(|t| t.w))?;
+        let (left, right) = (cards[0].start, cards.last()?.end);
+        let width = cards[0].end - left;
         if r == 0 {
             cols = cards.len();
+            middle = left + right;
+            if (middle - img.w as f64).abs() > MAX_SKEW * width {
+                return None;
+            }
         }
         let short = cards.len() < cols;
         if cols < 2 || cards.len() > cols || tiles.len() + cards.len() > 40 || (short && r + 1 != rows.len()) {
             return None;
         }
-        let left = cards[0].start;
-        let width = cards[0].end - left;
         let tolerance = (0.01 * width).max(1.5);
-        let centered = (left + cards.last()?.end - img.w as f64).abs() <= tolerance;
-        if (!short && left > width) || (!centered && (!short || (left - tiles[0].x).abs() > tolerance)) {
+        let centered = (left + right - middle).abs() <= tolerance;
+        if !centered && (!short || (left - tiles[0].x).abs() > tolerance) {
             return None;
         }
 
@@ -253,10 +287,51 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_truncated_row() {
-        let mut cropped = draw(6);
-        cropped.h = 245;
-        cropped.px.truncate(3 * cropped.w * cropped.h);
-        assert!(detect(&cropped).is_none());
+    fn accepts_margins_wider_than_a_card() {
+        let (deck, pad_x, pad_y) = (draw(82), 100, 120);
+        let mut img = RgbImg::new(deck.w + 2 * pad_x, deck.h + 2 * pad_y);
+        img.px.fill(20);
+        for (from, to) in deck.px.chunks_exact(3 * deck.w).zip(img.px.chunks_exact_mut(3 * img.w).skip(pad_y)) {
+            to[3 * pad_x..3 * (pad_x + deck.w)].copy_from_slice(from);
+        }
+        let tiles = detect(&img).unwrap();
+        assert_eq!(tiles.len(), 7);
+        assert!((tiles[0].x - 106.5).abs() < 0.2 && (tiles[0].y - 126.0).abs() < 0.2);
+    }
+
+    fn crop(img: &RgbImg, x: Range<usize>, y: Range<usize>) -> RgbImg {
+        let mut out = RgbImg::new(x.len(), y.len());
+        for (to, from) in out.px.chunks_exact_mut(3 * x.len()).zip(img.px.chunks_exact(3 * img.w).skip(y.start)) {
+            to.copy_from_slice(&from[3 * x.start..3 * x.end]);
+        }
+        out
+    }
+
+    #[test]
+    fn completes_slightly_clipped_outer_cards() {
+        // Cut 5.5 px off the left column, 7 off the top row and 8 off the bottom row.
+        for last in [6, 82] {
+            let deck = draw(last);
+            let whole = detect(&deck).unwrap();
+            let tiles = detect(&crop(&deck, 12..232, 13..306)).unwrap();
+            assert_eq!(tiles.len(), whole.len());
+            for (tile, whole) in tiles.iter().zip(whole) {
+                assert!((tile.x + 12.0 - whole.x).abs() < 0.3 && (tile.y + 13.0 - whole.y).abs() < 0.3);
+                assert!((tile.w - whole.w).abs() < 0.3 && (tile.h - whole.h).abs() < 0.3);
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_missing_rows_and_cards_cut_deeper() {
+        let deck = draw(82);
+        assert!(detect(&crop(&deck, 0..236, 0..245)).is_none());
+        assert!(detect(&crop(&deck, 0..236, 0..300)).is_none());
+        assert!(detect(&crop(&deck, 16..236, 0..320)).is_none());
+        // Without its last row, a wide top margin has no counterpart below.
+        let mut framed = RgbImg::new(deck.w, deck.h + 30);
+        framed.px.fill(20);
+        framed.px[3 * deck.w * 30..].copy_from_slice(&deck.px);
+        assert!(detect(&crop(&framed, 0..236, 0..242)).is_none());
     }
 }
